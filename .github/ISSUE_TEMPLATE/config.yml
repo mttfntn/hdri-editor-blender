@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: User guide
+    url: https://github.com/mttfntn/hdri-editor-blender#readme
+    about: How to install and use HDRI Editor and HDRI Editor for Octane.
+  - name: Report a security problem privately
+    url: https://github.com/mttfntn/hdri-editor-blender/security/advisories/new
+    about: Please do not open a public issue for security problems.
