@@ -9,7 +9,7 @@ The add-on comes in two versions with the **same tools and the same interface**.
 | Renderer | Cycles and EEVEE | Octane (OctaneBlender) |
 | Sidebar tab | **HDRI Editor** | **HDRI Octane** |
 | How it works | Builds a node network in the World: every light is procedural, so the result is sharp at any resolution | Renders the HDRI map itself and gives it to Octane as an image (see [Octane version](#octane-version)) |
-| Version | 9.7 | 1.1 |
+| Version | 9.8 | 1.2 |
 
 Everything in this file applies to both versions unless a section is marked **Cycles only** or **Octane only**.
 
@@ -72,7 +72,7 @@ Every section is a sub-panel you can **collapse** by clicking its title.
 | **HDRI Editor** (top) | **Open 2D Editor**, and the **Preview**: a small map of the lighting. **Live** updates it while you edit; turn it off and use the ↻ button to update it only when you want. The arrow next to "Preview" hides it. |
 | **HDRI Scenes** | Your stored lighting setups (see [HDRI scenes](#hdri-scenes)), with **Revert**, **Import** and **Export**. |
 | **Octane Map** *(Octane only)* | Map status, resolutions, **Refresh**, **Rebuild World**, **Import from Cycles HDRI Editor** (see [Octane version](#octane-version)). |
-| **Background** | **Color**, **Gradient** (bottom → top ramp) or **Image** (an HDRI or any image). Below that: **Base Strength** (background only), **Lights Strength** (all lights), **Overall Strength** (everything), **Blur**, **Rotation** (X / Y / Z). |
+| **Background** | **Color**, **Gradient** (bottom → top ramp) or **Image** (an HDRI or any image). Below that: **Base Strength** (background only), **Lights Strength** (all lights), **Overall Strength** (everything), **Blur**, **Rotation** (X / Y / Z; rotates the whole HDRI, background and lights together) and **Show Rotation in Editor**. |
 | **Camera Visibility** | **Same as Lighting**, or **Solid Color**: the camera sees a flat colour while reflections and lighting still use the HDRI. In the Cycles version this panel also has **Transparent** (film transparency). In Octane, use the kernel's Alpha channel instead. |
 | **Lights** | The list of lights. **The top of the list is in front.** Buttons: **+** add, **−** remove, image icon (add a light from image files), **▲ ▼** move in front of or behind other lights. Click the eye icon to mute a light, double-click to rename. |
 | **Active Light** | Settings of the selected light, with its own sub-panels: **Color & Brightness**, **Fill & Texture**, **Falloff**, **Position**, **Animation** (see [Light settings](#light-settings)). |
@@ -113,8 +113,11 @@ Click **Open 2D Editor** in the sidebar. The editor's controls are also listed a
 | **]** / **[** | Bring forward / send backward (front = top of the list) |
 | **X** / **Delete** | Delete the light |
 | **I** | Add a textured light from image files, at the mouse position |
+| **Z** | Spin the whole HDRI around the vertical axis: move the mouse, **left-click / Enter** to confirm, **right-click / Esc** to cancel. Auto-keying keys it. |
 
 The selected light is outlined in **blue**. Muted lights show only a grey outline.
+
+The 2D editor shows the HDRI's **Z rotation** (the spin): everything slides sideways and wraps around, while the lights keep their own positions. **X / Y tilts** aren't shown there (a note in the corner reminds you); the sidebar preview shows the full rotation. Turn this off with **Background → Show Rotation in Editor**.
 
 ---
 
@@ -208,6 +211,23 @@ HDRI scenes are complete lighting setups stored in the .blend, like KeyShot's en
 | **Import / Export** | JSON files (see below) |
 
 Double-click a scene to rename it. The globe icon marks the scene you are editing now.
+
+Each scene keeps its own **rotation**, strengths, blur and colours, including their keyframes, so one scene can stay still while another spins.
+
+### Switching scenes at timeline markers
+
+Link HDRI scenes to **timeline markers** to change the lighting during an animation, with a hard cut at each marker.
+
+1. Select a scene in the list.
+2. Move the playhead to the frame where that scene should start.
+3. Click **+** next to the marker field. This adds a marker named after the scene at that frame and links it. To link a marker that already exists, pick it in the marker field instead.
+
+During playback, scrubbing and rendering, each frame uses the scene of the **last linked marker at or before it**. Frames before the first marker use the first marker's scene. Moving a marker in the timeline moves the switch with it.
+
+- **Switch Scenes at Markers** (in the same box) turns this on or off.
+- **A scene without a marker stays put while you work**, so you can move the playhead to place its marker. Renders always follow the markers.
+- The list shows each scene's marker. A red **(missing)** label means its marker was deleted, and that scene is then skipped.
+- JSON exports and imports keep the marker links (by marker name).
 
 ---
 
