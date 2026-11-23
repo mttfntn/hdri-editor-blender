@@ -3,7 +3,7 @@ schema_version = "1.0.0"
 id = "hdri_editor"
 version = "1.0.0"
 name = "HDRI Editor"
-tagline = "Paint studio lighting on a 2D HDRI map and see it live in Cycles and EEVEE"
+tagline = "Paint studio HDRI lighting on a 2D map, live in Cycles and EEVEE"
 maintainer = "Matteo Fontana"
 type = "add-on"
 website = "https://github.com/mttfntn/hdri-editor-blender"
@@ -17,7 +17,7 @@ license = ["SPDX:GPL-3.0-or-later"]
 copyright = ["2026 Matteo Fontana"]
 
 [permissions]
-files = "Export and import lighting setups (JSON) and save baked HDRI images"
+files = "Export/import lighting setups (JSON), save baked HDRIs"
 
 [build]
 paths_exclude_pattern = ["__pycache__/", "*.pyc", "/.*"]
