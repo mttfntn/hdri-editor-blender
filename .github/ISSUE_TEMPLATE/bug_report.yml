@@ -1,0 +1,99 @@
+name: Bug report
+description: Something does not work as described in the README
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please check the [README](https://github.com/mttfntn/hdri-editor-blender#readme) first (especially "Tips and troubleshooting"), and whether an issue for the same problem already exists.
+
+  - type: dropdown
+    id: extension
+    attributes:
+      label: Which extension?
+      options:
+        - HDRI Editor (Cycles / EEVEE)
+        - HDRI Editor for Octane
+        - Both
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Extension version
+      description: Shown in Edit › Preferences › Get Extensions
+      placeholder: "1.0.0"
+    validations:
+      required: true
+
+  - type: input
+    id: blender
+    attributes:
+      label: Blender version
+      description: Help › About Blender. HDRI Editor supports Blender 5.3 only.
+      placeholder: "5.3.0"
+    validations:
+      required: true
+
+  - type: input
+    id: octane
+    attributes:
+      label: OctaneBlender version (Octane only)
+      description: Edit › Preferences › Add-ons › OctaneBlender
+      placeholder: "32.2.0"
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+
+  - type: dropdown
+    id: legacy
+    attributes:
+      label: Is an old single-file version still installed?
+      description: Edit › Preferences › Add-ons › search "HDRI" (hdri_editor_pro.py / hdri_editor_octane.py). It must be removed.
+      options:
+        - "No"
+        - "Yes"
+        - I don't know
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you saw, and what you expected instead. Which part was involved (2D editor, preview, HDRI scenes, markers, keyframes, JSON, bake, Octane map)?
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What you clicked or ran, in order, starting from a new file if possible.
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: media
+    attributes:
+      label: Screenshots, a .blend or an exported JSON setup
+      description: Drag images here, a small .blend, or the .json from Export (zip files to attach them).
+
+  - type: textarea
+    id: console
+    attributes:
+      label: Error messages
+      description: Messages in the system console (Window › Toggle System Console on Windows), or any Blender error.
+      render: shell
