@@ -1,17 +1,25 @@
-# Real-Time HDRI Editor Pro
+# HDRI Editor
 
-Paint studio lighting on a flat 2D map of the environment and see it live in Blender, a bit like KeyShot's HDRI editor or HDR Light Studio. Place round or rectangular lights, soft scrims and gradients, keep several lighting setups ("HDRI scenes") in one .blend, animate them, and bake the result to an HDRI image.
+[![Blender](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fmttfntn%2Fhdri-editor-blender%2Fmain%2Fhdri_editor%2Fblender_manifest.toml&query=%24.blender_version_min&label=Blender&color=E87D0D&logo=blender&logoColor=white)](https://www.blender.org/download/)
+[![Release](https://img.shields.io/github/v/release/mttfntn/hdri-editor-blender)](https://github.com/mttfntn/hdri-editor-blender/releases/latest)
+[![HDRI Editor download](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fmttfntn%2Fhdri-editor-blender%2Fbadges%2Fsize.json&query=%24.hdri_editor&label=HDRI%20Editor%20zip&color=blue)](https://github.com/mttfntn/hdri-editor-blender/releases/latest)
+[![HDRI Editor for Octane download](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fmttfntn%2Fhdri-editor-blender%2Fbadges%2Fsize.json&query=%24.hdri_editor_octane&label=Octane%20zip&color=blue)](https://github.com/mttfntn/hdri-editor-blender/releases/latest)
+[![Tests](https://github.com/mttfntn/hdri-editor-blender/actions/workflows/ci.yml/badge.svg)](https://github.com/mttfntn/hdri-editor-blender/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/mttfntn/hdri-editor-blender)](LICENSE)
+[![Language](https://img.shields.io/github/languages/top/mttfntn/hdri-editor-blender)](https://github.com/mttfntn/hdri-editor-blender)
 
-The add-on comes in two versions with the **same tools and the same interface**. Only how the lighting reaches the renderer differs:
+Paint studio lighting on a flat 2D map of the environment and see it live in Blender, a bit like KeyShot's HDRI editor or HDR Light Studio. Place round or rectangular lights, soft scrims and gradients, keep several lighting setups ("HDRI scenes") in one .blend, switch them at timeline markers, animate them, and bake the result to an HDRI image.
 
-| | `hdri_editor_pro.py` | `hdri_editor_octane.py` |
+It comes as two Blender extensions with the **same tools and the same interface**. Only how the lighting reaches the renderer differs:
+
+| | **HDRI Editor** | **HDRI Editor for Octane** |
 |---|---|---|
-| Renderer | Cycles and EEVEE | Octane (OctaneBlender) |
-| Sidebar tab | **HDRI Editor** | **HDRI Octane** |
+| Release zip | `hdri_editor-<version>.zip` | `hdri_editor_octane-<version>.zip` |
+| Renderer | Cycles and EEVEE | Octane (needs the OctaneBlender add-on) |
+| Sidebar tab | **HDRI Editor** | **HDRI Editor for Octane** |
 | How it works | Builds a node network in the World: every light is procedural, so the result is sharp at any resolution | Renders the HDRI map itself and gives it to Octane as an image (see [Octane version](#octane-version)) |
-| Version | 9.8 | 1.2 |
 
-Everything in this file applies to both versions unless a section is marked **Cycles only** or **Octane only**.
+Supports **Blender 5.3**. Everything in this file applies to both extensions unless a section is marked **Cycles only** or **Octane only**.
 
 ---
 
@@ -33,25 +41,26 @@ Everything in this file applies to both versions unless a section is marked **Cy
 
 ## Installation
 
-1. In Blender, open **Edit → Preferences → Add-ons**.
-2. If an older copy is installed, **remove it first**, then restart Blender. An old copy keeps running until you restart.
-3. Click **Install from Disk…** (the arrow menu at the top right of the Add-ons tab) and choose the file:
-   - `hdri_editor_pro.py` for Cycles / EEVEE;
-   - `hdri_editor_octane.py` for Octane. The **OctaneBlender** add-on must be installed and enabled too.
-4. Tick the add-on to enable it, and check the version number shown in its details.
+1. Download the zip you need from the [latest release](https://github.com/mttfntn/hdri-editor-blender/releases/latest):
+   - `hdri_editor-<version>.zip` for Cycles / EEVEE;
+   - `hdri_editor_octane-<version>.zip` for Octane. The **OctaneBlender** add-on must be installed and enabled too.
+2. In Blender: **Edit › Preferences › Get Extensions**, then the **⌄** menu (top right) › **Install from Disk…**, and pick the zip.
+3. Check that it is enabled in **Get Extensions** (the version is shown there).
 
-**Both versions can be enabled at the same time** in the same Blender. Use **one version per World**, though: the Cycles version rebuilds the World node tree whenever it updates, which would delete the Octane version's nodes in that World.
+**Upgrading from the old single-file version** (`hdri_editor_pro.py` or `hdri_editor_octane.py` in **Preferences › Add-ons**): disable and remove it first, then restart Blender, then install the zip. Both register the same settings, so they must not run together. Your lighting saved in .blend files is kept: the extensions read the same data.
+
+**Both extensions can be enabled at the same time.** Use **one per World**, though: the Cycles version rebuilds the World node tree whenever it updates, which would delete the Octane version's nodes in that World.
 
 **Requirements**
-- **Cycles / EEVEE version:** Blender 3.4 or newer (tested on 5.2 and 5.3).
-- **Octane version:** Blender 5.1 or newer with OctaneBlender (tested with OctaneBlender 31.7 / Octane 2026.3 on Blender 5.3).
+- Blender 5.3.
+- For HDRI Editor for Octane: OctaneBlender (tested with OctaneBlender 32.2 on Blender 5.3).
 
 ---
 
 ## Quick start
 
 1. Open a **Shader Editor** and set it to **World** (the drop-down at the top left of the editor).
-2. Press **N** to open the sidebar and click the **HDRI Editor** tab (**HDRI Octane** for the Octane version).
+2. Press **N** to open the sidebar and click the **HDRI Editor** tab (**HDRI Editor for Octane** for the Octane version).
 3. Click **Open 2D Editor**. The map of the whole environment appears over the node editor.
 4. **Ctrl + left-click** on the map to add a light. Drag it to move it, and use the mouse wheel with Shift / Ctrl / Alt to change its size, brightness and softness.
 5. Press **Esc** or **right-click** to leave the 2D editor. Your lights stay, and you can keep editing them in the sidebar.
@@ -286,10 +295,10 @@ The baked image also appears in Blender's image list.
 
 ## Octane version
 
-Octane can't run Blender's shader nodes, so the Octane version **renders the HDRI map itself** and hands it to Octane as an image, the way KeyShot and HDR Light Studio do. Cycles isn't involved.
+Octane can't run Blender's shader nodes, so HDRI Editor for Octane **renders the HDRI map itself** and hands it to Octane as an image, the way KeyShot and HDR Light Studio do. Cycles isn't involved.
 
-1. The add-on computes the equirectangular map from your lights on the CPU. It uses the same maths as the sidebar preview and the bake.
-2. The map is stored in a Blender image called **"HDRI Editor Map (Octane)"**.
+1. The extension computes the equirectangular map from your lights on the CPU. It uses the same maths as the sidebar preview and the bake.
+2. The map is stored in a Blender image called **"HDRI Editor for Octane map"**.
 3. In the World it builds one framed chain, set as the active Octane World Output:
 
    **Spherical projection → RGB image (the map) → Texture environment → World Output**
@@ -303,7 +312,7 @@ Octane can't run Blender's shader nodes, so the Octane version **renders the HDR
 - **While Editing:** the quick map sent during edits (512, **1024** default, 2048).
 - **Refresh:** recompute and resend the map now.
 - **Rebuild World:** recreate the add-on's Octane nodes, for example if you deleted them.
-- **Import from Cycles HDRI Editor:** brings the setup and the HDRI scenes made with the Cycles version in this .blend into the Octane version, as new HDRI scenes. This works even when the Cycles add-on is disabled.
+- **Import from Cycles HDRI Editor:** brings the setup and the HDRI scenes made with the Cycles version in this .blend into the Octane version, as new HDRI scenes. This works even when HDRI Editor (the Cycles version) is disabled.
 
 **Good to know**
 - **Overall Strength** sets the Texture environment's **Power**, so it's instant and needs no new map.
@@ -319,11 +328,23 @@ Octane can't run Blender's shader nodes, so the Octane version **renders the HDR
 ## Tips and troubleshooting
 
 - **The panel doesn't show.** The Shader Editor must be set to **World**, and the World must exist (Scene properties → World).
-- **The preview is huge or misplaced.** You're probably running an old copy: remove it, restart Blender and install the latest file. The preview resizes itself to the sidebar width a moment after the panel opens or the sidebar changes size.
+- **The preview is huge or misplaced.** You're probably running an old copy: remove it, restart Blender and install the zip from the latest release. The preview resizes itself to the sidebar width a moment after the panel opens or the sidebar changes size.
 - **Things feel slow.**
   - Turn off **Live** in the preview, and collapse sub-panels you don't use.
   - In the Octane version, lower **While Editing** to 512.
 - **Lights look wrong after importing a JSON.** Check which HDRI scene is open. The import opens the scene that was active when the file was exported.
 - **A JSON file can't find its images.** The images aren't inside the JSON: place them at the same paths, or reassign them with the Texture / Image fields.
 - **Octane doesn't update.** Check the **Octane Map** status, then press **Refresh**. If the nodes are missing, press **Rebuild World**.
-- **Keep both versions in one Blender if you like,** but give each World only one of them.
+- **Keep both extensions in one Blender if you like,** but give each World only one of them.
+
+---
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Security problems: [SECURITY.md](SECURITY.md), not public issues.
+
+How the code is organised, how to run the tests and how to make a release: [HANDOVER.md](HANDOVER.md) (for people) and [AGENTS.md](AGENTS.md) (for AI assistants).
+
+## License
+
+GPL-3.0-or-later, see [LICENSE](LICENSE). © 2026 Matteo Fontana.
