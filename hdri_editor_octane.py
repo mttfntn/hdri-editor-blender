@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Real-Time HDRI Editor Pro (Octane)",
     "author": "Your Name",
-    "version": (1, 1),
+    "version": (1, 3),
     "blender": (5, 1, 0),
     "location": "Shader Editor (World) > Sidebar (N) > HDRI Octane",
     "description": "Paint light spots on a 2D equirectangular map and see them live in the Octane world",
@@ -59,6 +59,30 @@ def pin_frame(pin):
     e2 = tuple(cr * e[i] + sr * n[i] for i in range(3))
     n2 = tuple(-sr * e[i] + cr * n[i] for i in range(3))
     return lat0, az0, c, e2, n2
+
+
+def view_spin(scene):
+    """Horizontal shift (fraction of the map) that shows the world's Z rotation in the 2D editor."""
+    if not scene.hdrio_show_rotation:
+        return 0.0
+    return (-scene.hdrio_rotation[2] / TAU) % 1.0
+
+
+def _unspin(view_u, spin):
+    """Map position under the mouse -> the light's own u (the spin is only a view)."""
+    return view_u if spin == 0.0 else (view_u - spin) % 1.0
+
+
+class _ViewPin:
+    """A light as the 2D editor shows it with the world spin: same light, u shifted."""
+    __slots__ = ("_pin", "u")
+
+    def __init__(self, pin, spin):
+        self._pin = pin
+        self.u = (pin.u + spin) % 1.0 if spin else pin.u
+
+    def __getattr__(self, name):
+        return getattr(self._pin, name)
 
 
 def rect_half_angles(pin, radius_deg):
@@ -361,16 +385,6 @@ def _map_key(scene):
     return json.dumps(d, sort_keys=True)
 
 
-def world_rotation(scene):
-    """Rows of the matrix that turns a map direction into the lookup direction (inverse world rotation)."""
-    from mathutils import Euler
-    r = scene.hdrio_rotation
-    if abs(r[0]) + abs(r[1]) + abs(r[2]) < 1e-9:
-        return None
-    m = Euler(tuple(r), 'XYZ').to_matrix().transposed()
-    return [tuple(m[i]) for i in range(3)]
-
-
 def blur_map(np, col, degrees):
     """Gaussian-like blur of an equirect map (3 box passes); horizontal width grows 1/cos(latitude)."""
     if degrees <= 1e-4:
@@ -650,6 +664,17 @@ def eval_sources(np, scene, preview, size=(PREVIEW_W, PREVIEW_H)):
     return src
 
 
+def world_rotation(scene):
+    """Rows of the matrix that turns a map direction into the lookup direction (inverse world rotation,
+    like the Mapping node in Texture mode), or None when there is no rotation."""
+    from mathutils import Euler
+    z = scene.hdrio_rotation[2]   # only the spin around the vertical axis is used (no X / Y tilt)
+    if abs(z) < 1e-9:
+        return None
+    m = Euler((0.0, 0.0, z), 'XYZ').to_matrix().transposed()
+    return [tuple(m[i]) for i in range(3)]
+
+
 def evaluate_hdri(np, scene, W, H, row0, row1, src, rot=None, apply_strength=True):
     """The HDRI maths: linear RGB (rows, W, 3) of the equirectangular map for pixel rows row0..row1
     (row 0 = bottom). rot = rows of the inverse world rotation (None = the unrotated editing view)."""
@@ -763,7 +788,8 @@ def render_preview(scene):
     """Minimal preview of the lit map -> (left half, right half, full) RGBA float display arrays."""
     import numpy as np
     W, H = PREVIEW_W, PREVIEW_H
-    col = evaluate_hdri(np, scene, W, H, 0, H, eval_sources(np, scene, preview=True))
+    col = evaluate_hdri(np, scene, W, H, 0, H, eval_sources(np, scene, preview=True),
+                        rot=world_rotation(scene) if scene.hdrio_show_rotation else None)
     disp = (1.0 - np.exp(-col)) ** (1.0 / 2.2)   # simple tone map + gamma for display
     full = np.ones((H, W, 4), dtype=np.float32)
     full[..., :3] = np.clip(disp, 0.0, 1.0)
@@ -1197,15 +1223,54 @@ def _redraw_editors():
         pass
 
 
+def scene_for_frame(scene, frame):
+    """Index of the HDRI scene whose marker is the last one at or before `frame` (before the first
+    marker: the first marker's scene), or None when no HDRI scene is linked to an existing marker."""
+    best = first = None
+    for i, item in enumerate(scene.hdrio_presets):
+        mk = scene.timeline_markers.get(item.marker) if item.marker else None
+        if mk is None:
+            continue
+        if mk.frame <= frame and (best is None or mk.frame > best[0]):
+            best = (mk.frame, i)
+        if first is None or mk.frame < first[0]:
+            first = (mk.frame, i)
+    pick = best or first
+    return pick[1] if pick else None
+
+
+def _on_show_rotation(self, context):
+    request_preview(force=True)
+    _redraw_editors()
+
+
+def _follow_markers(scene, rendering=False):
+    """Switch to the HDRI scene of the current timeline marker (hard cut). While you work, a scene that
+    is not linked to a marker yet stays put (so you can move the playhead to place its marker);
+    renders always follow the markers."""
+    if scene is None or not scene.hdrio_use_markers:
+        return
+    cur = scene.hdrio_scene_current
+    if not rendering and 0 <= cur < len(scene.hdrio_presets):
+        own = scene.hdrio_presets[cur].marker
+        if not own or scene.timeline_markers.get(own) is None:
+            return
+    idx = scene_for_frame(scene, scene.frame_current)
+    if idx is not None and idx != scene.hdrio_scene_current:
+        switch_to_scene(scene, idx)
+
+
 # Animation does not call property update callbacks, so push values into the nodes on every frame change
 @persistent
 def _on_frame_change(scene, depsgraph=None):
+    _follow_markers(scene)
     sync_world_nodes(scene)
     _redraw_editors()
 
 
 @persistent
 def _on_render_pre(scene, depsgraph=None):
+    _follow_markers(scene, rendering=True)
     sync_world_nodes(scene)
     try:
         map_final_sync(scene)   # never render with a live / outdated map
@@ -1371,6 +1436,9 @@ def new_uid():
 class HDRIOPresetItem(bpy.types.PropertyGroup):
     name: StringProperty(name="Name", default="Scene")
     data: StringProperty(name="Data", description="JSON snapshot of the setup", options={'HIDDEN'})
+    marker: StringProperty(
+        name="Marker", description="Timeline marker that switches to this HDRI scene during playback and "
+                                   "rendering (it stays active until the next linked marker)")
 
 
 PIN_FIELDS = ("name", "shape", "blend_mode", "mute", "u", "v", "radius", "aspect", "rotation",
@@ -1444,34 +1512,107 @@ def _find_fcurve(scene, data_path, index):
     return None
 
 
+PREFIX = "hdrio_"   # scene property prefix (stored without it in setups, so both add-on versions read them)
+SCENE_ANIM_FIELDS = ("base_color", "base_strength", "lights_strength", "strength", "blur", "rotation", "cam_color")
+
+
+def _scene_anim_props():
+    return {PREFIX + k for k in SCENE_ANIM_FIELDS}
+
+
+def _capture_scene_anim(scene):
+    """Keyframes of the background / world settings of this setup: [{prop, index, keys}]."""
+    out = []
+    try:
+        ad = scene.animation_data
+        if not ad or not ad.action:
+            return out
+        wanted = _scene_anim_props()
+        for col in _fcurve_collections(ad.action):
+            for fc in col:
+                if fc.data_path in wanted:
+                    keys = [[kp.co[0], kp.co[1], kp.interpolation, kp.easing, kp.handle_left_type,
+                             kp.handle_right_type, kp.handle_left[0], kp.handle_left[1],
+                             kp.handle_right[0], kp.handle_right[1]] for kp in fc.keyframe_points]
+                    out.append({"prop": fc.data_path[len(PREFIX):], "index": fc.array_index, "keys": keys})
+    except Exception:
+        pass
+    return out
+
+
+def _restore_keys(scene, owner, prop, idx, vec, keys, path):
+    """Recreate keyframes [frame, value, interpolation, ...] of owner.prop on the scene's action."""
+    for k in keys:
+        if vec:
+            getattr(owner, prop)[idx] = k[1]
+        else:
+            setattr(owner, prop, k[1])
+        owner.keyframe_insert(data_path=prop, index=idx if vec else -1, frame=k[0])
+    fc = _find_fcurve(scene, path, idx if vec else 0)
+    if fc is None:
+        return
+    by_frame = {round(kp.co[0], 4): kp for kp in fc.keyframe_points}
+    for k in keys:
+        kp = by_frame.get(round(k[0], 4))
+        if kp is None or len(k) < 10:
+            continue
+        try:
+            kp.interpolation, kp.easing = k[2], k[3]
+            kp.handle_left_type, kp.handle_right_type = k[4], k[5]
+            kp.handle_left = (k[6], k[7])
+            kp.handle_right = (k[8], k[9])
+        except (TypeError, ValueError):
+            pass
+
+
+def _restore_scene_anim(scene, entries):
+    for ent in entries:
+        name, idx = ent.get("prop"), int(ent.get("index", 0))
+        if name not in SCENE_ANIM_FIELDS:
+            continue
+        prop = PREFIX + name
+        vec = name in ("base_color", "rotation", "cam_color")
+        _restore_keys(scene, scene, prop, idx, vec, ent.get("keys", []), prop)
+
+
+def _eval_anim(scene):
+    """Put this frame's animated values into the lights / settings (what a frame change does), without
+    calling frame_set (not allowed while Blender is already changing frames)."""
+    ad = scene.animation_data
+    if not ad or not ad.action:
+        return
+    frame = scene.frame_current
+    wanted = _scene_anim_props()
+    for col in _fcurve_collections(ad.action):
+        for fc in col:
+            path = fc.data_path
+            try:
+                if path in wanted:
+                    owner, prop = scene, path
+                else:
+                    i = _pin_index(path)
+                    if i is None or i >= len(scene.hdrio_pins) or "]." not in path:
+                        continue
+                    owner, prop = scene.hdrio_pins[i], path[path.index("].") + 2:]
+                    if prop not in ANIM_PROPS:
+                        continue
+                value = fc.evaluate(frame)
+                cur = getattr(owner, prop)
+                if hasattr(cur, "__len__"):
+                    cur[fc.array_index] = value
+                else:
+                    setattr(owner, prop, value)
+            except Exception:
+                pass
+
+
 def _restore_anim(scene, i, entries):
     pin = scene.hdrio_pins[i]
     for ent in entries:
         prop, idx = ent.get("prop"), int(ent.get("index", 0))
         if prop not in ANIM_PROPS:
             continue
-        vec = prop == "color"
-        for k in ent.get("keys", []):
-            if vec:
-                getattr(pin, prop)[idx] = k[1]
-            else:
-                setattr(pin, prop, k[1])
-            pin.keyframe_insert(data_path=prop, index=idx if vec else -1, frame=k[0])
-        fc = _find_fcurve(scene, f"hdrio_pins[{i}].{prop}", idx if vec else 0)
-        if fc is None:
-            continue
-        by_frame = {round(kp.co[0], 4): kp for kp in fc.keyframe_points}
-        for k in ent.get("keys", []):
-            kp = by_frame.get(round(k[0], 4))
-            if kp is None or len(k) < 10:
-                continue
-            try:
-                kp.interpolation, kp.easing = k[2], k[3]
-                kp.handle_left_type, kp.handle_right_type = k[4], k[5]
-                kp.handle_left = (k[6], k[7])
-                kp.handle_right = (k[8], k[9])
-            except (TypeError, ValueError):
-                pass
+        _restore_keys(scene, pin, prop, idx, prop == "color", ent.get("keys", []), f"hdrio_pins[{i}].{prop}")
 
 
 def _canon(key):
@@ -1488,6 +1629,9 @@ def preset_capture(scene):
     anim = _capture_anim(scene)
     sd = {k: _plain(getattr(scene, k)) for k in SCENE_FIELDS}
     sd["hdrio_image"] = _image_ref(scene.hdrio_image)
+    scene_anim = _capture_scene_anim(scene)
+    if scene_anim:
+        sd["anim"] = scene_anim
     bg = find_ramp(scene, "bg")
     if bg:
         sd["bg_ramp"] = ramp_snapshot(bg)
@@ -1546,14 +1690,14 @@ def preset_apply(scene, data):
             if pd.get("anim"):
                 has_anim = True
                 _restore_anim(scene, i, pd["anim"])
+        if sd.get("anim"):
+            has_anim = True
+            _restore_scene_anim(scene, sd["anim"])
+        if has_anim:
+            _eval_anim(scene)   # animated values of the current frame
         scene.hdrio_active_pin_index = max(0, min(len(scene.hdrio_pins) - 1, int(data.get("active", 0))))
     finally:
         _SYNCING = False
-    if has_anim:
-        try:
-            scene.frame_set(scene.frame_current)   # animated values for the current frame
-        except Exception:
-            pass
     sync_world_nodes(scene, force=True)
     request_preview(force=True)
 
@@ -1574,13 +1718,14 @@ def has_pin_anim(scene):
 
 
 def clear_all_pin_anim(scene):
-    """Delete the F-curves of every light (before another setup is loaded)."""
+    """Delete the F-curves of every light and of the setup's world settings (before another setup is loaded)."""
     try:
         ad = scene.animation_data
         if not ad or not ad.action:
             return
+        wanted = _scene_anim_props()
         for col in _fcurve_collections(ad.action):
-            for fc in [f for f in col if _pin_index(f.data_path) is not None]:
+            for fc in [f for f in col if _pin_index(f.data_path) is not None or f.data_path in wanted]:
                 col.remove(fc)
     except Exception:
         pass
@@ -1968,17 +2113,23 @@ def _ring_lines(pts):
     return verts
 
 
-def _draw_image(img, x, y, w, h):
+def _draw_image(img, x, y, w, h, spin=0.0):
+    """Draw an equirect image; spin shifts it sideways (wrapping around the seam)."""
     try:
         shader = gpu.shader.from_builtin('IMAGE')
         tex = gpu.texture.from_image(img)
-        batch = batch_for_shader(
-            shader, 'TRI_FAN',
-            {"pos": ((x, y), (x + w, y), (x + w, y + h), (x, y + h)),
-             "texCoord": ((0, 0), (1, 0), (1, 1), (0, 1))})
-        shader.bind()
-        shader.uniform_sampler("image", tex)
-        batch.draw(shader)
+        # (screen u0, screen u1, image u0, image u1): image u -> screen (u + spin) % 1
+        parts = [(0.0, 1.0, 0.0, 1.0)] if spin <= 1e-6 else [(spin, 1.0, 0.0, 1.0 - spin),
+                                                             (0.0, spin, 1.0 - spin, 1.0)]
+        for s0, s1, t0, t1 in parts:
+            x0, x1 = x + s0 * w, x + s1 * w
+            batch = batch_for_shader(
+                shader, 'TRI_FAN',
+                {"pos": ((x0, y), (x1, y), (x1, y + h), (x0, y + h)),
+                 "texCoord": ((t0, 0), (t1, 0), (t1, 1), (t0, 1))})
+            shader.bind()
+            shader.uniform_sampler("image", tex)
+            batch.draw(shader)
     except Exception:
         pass
 
@@ -2028,6 +2179,7 @@ def _draw_callback():
         return
     scene = ctx.scene
     cx, cy, cw, ch = canvas_rect(scene)
+    spin = view_spin(scene)   # the world's Z rotation, shown as a sideways shift of everything
     shader = _uniform_shader()
     gpu.state.blend_set('ALPHA')
 
@@ -2036,7 +2188,7 @@ def _draw_callback():
                [(cx, cy), (cx + cw, cy), (cx + cw, cy + ch), (cx, cy), (cx + cw, cy + ch), (cx, cy + ch)],
                (0.04, 0.04, 0.05, 1.0))
     if scene.hdrio_bg_mode == 'IMAGE' and scene.hdrio_image:
-        _draw_image(scene.hdrio_image, cx, cy, cw, ch)
+        _draw_image(scene.hdrio_image, cx, cy, cw, ch, spin)
     elif scene.hdrio_bg_mode == 'GRADIENT':
         ramp = find_ramp(scene, "bg")
         if ramp:
@@ -2066,7 +2218,7 @@ def _draw_callback():
 
     # shapes first (so handles always sit on top)
     for i in order:
-        pin = pins[i]
+        pin = _ViewPin(pins[i], spin)
         is_active = (i == active)
         inner_s, outer_s = falloff_scales(pin)
         t_out, l_out = pin_shapes(pin, cx, cy, cw, ch, pin.radius * outer_s)
@@ -2090,7 +2242,7 @@ def _draw_callback():
 
     # circular handles
     for i in order:
-        pin = pins[i]
+        pin = _ViewPin(pins[i], spin)
         is_active = (i == active)
         px, py = cx + pin.u * cw, cy + pin.v * ch
         rad = 9.0 if (is_active or i == hover) else 7.0
@@ -2107,7 +2259,7 @@ def _draw_callback():
 
     # scrim hotspot of the active light (orange diamond, drag it to move the hotspot)
     if 0 <= active < len(pins) and pins[active].fill == 'SCRIM':
-        pin = pins[active]
+        pin = _ViewPin(pins[active], spin)
         hx, hy = scrim_handle_px(pin, cx, cy, cw, ch)
         _line_width(1.0)
         _draw_prim(shader, 'LINES', [(cx + pin.u * cw, cy + pin.v * ch), (hx, hy)], (1.0, 0.55, 0.2, 0.6))
@@ -2126,6 +2278,10 @@ def _draw_callback():
     _text(14, 14, "S: radius   B: brightness   F: falloff   C: color   R: rotate   T: circle/rect   X: delete")
     _text(14, 68, "M: mute   ]: bring forward   [: send backward   (top of the list = front)")
     _text(14, 86, "Scrim: drag the orange dot to move the hotspot   Shift+Wheel on it: hotspot size")
+    _text(14, 104, "Z: spin the whole HDRI (move the mouse, click to confirm, right-click to cancel)")
+    if _STATE.get("spinning"):
+        _text(cx + 10, cy + ch - 22, f"HDRI rotation: {math.degrees(scene.hdrio_rotation[2]):.1f}\u00b0", 14,
+              (1.0, 0.8, 0.3, 1.0))
     gpu.state.blend_set('NONE')
 
 
@@ -2219,7 +2375,7 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
                 bpy.types.SpaceNodeEditor.draw_handler_remove(_STATE["handle"], 'WINDOW')
             except Exception:
                 pass
-        _STATE.update(running=False, handle=None, area=None, hover=None)
+        _STATE.update(running=False, handle=None, area=None, hover=None, spinning=False)
         if context.area:
             context.area.tag_redraw()
 
@@ -2228,8 +2384,10 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
 
     def _hit(self, scene, mx, my):
         cx, cy, cw, ch = canvas_rect(scene)
+        spin = view_spin(scene)
         for i, pin in enumerate(scene.hdrio_pins):   # generous grab radius; topmost light wins
-            if math.hypot(cx + pin.u * cw - mx, cy + pin.v * ch - my) <= 18.0:
+            u = _ViewPin(pin, spin).u
+            if math.hypot(cx + u * cw - mx, cy + pin.v * ch - my) <= 18.0:
                 return i
         return None
 
@@ -2237,7 +2395,7 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
         idx = scene.hdrio_active_pin_index
         if not (0 <= idx < len(scene.hdrio_pins)) or scene.hdrio_pins[idx].fill != 'SCRIM':
             return False
-        hx, hy = scrim_handle_px(scene.hdrio_pins[idx], *canvas_rect(scene))
+        hx, hy = scrim_handle_px(_ViewPin(scene.hdrio_pins[idx], view_spin(scene)), *canvas_rect(scene))
         return math.hypot(hx - mx, hy - my) <= 10.0
 
     def _start_tool(self, state, pin, mx, my, cx, cy, cw, ch):
@@ -2245,7 +2403,7 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
         self.start_x = mx
         self.start_val = getattr(pin, TOOL_KEYS[state])
         if state == 'ROTATE':
-            self.pivot = (cx + pin.u * cw, cy + pin.v * ch)
+            self.pivot = (cx + _ViewPin(pin, view_spin(bpy.context.scene)).u * cw, cy + pin.v * ch)
             self.start_angle = math.atan2(my - self.pivot[1], mx - self.pivot[0])
 
     def modal(self, context, event):
@@ -2264,6 +2422,7 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
         idx = scene.hdrio_active_pin_index
         has_pin = 0 <= idx < len(pins)
         cx, cy, cw, ch = canvas_rect(scene)
+        spin = view_spin(scene)
         etype = event.type
         pressed = event.value == 'PRESS'
 
@@ -2280,6 +2439,25 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
                 scene.hdrio_canvas_y = self.pan_start[3] + (my - self.pan_start[1])
             elif etype == 'MIDDLEMOUSE' and event.value == 'RELEASE':
                 self.panning = False
+            return {'RUNNING_MODAL'}
+
+        # ---- Z: spin the whole HDRI (world rotation around the vertical axis) ---
+        if self.state == 'SPIN':
+            if etype == 'MOUSEMOVE':
+                # dragging right moves everything right
+                scene.hdrio_rotation = (0.0, 0.0, self.start_val - (mx - self.start_x) / cw * TAU)
+            elif etype in {'LEFTMOUSE', 'RET', 'NUMPAD_ENTER'} and pressed:
+                try:
+                    if scene.tool_settings.use_keyframe_insert_auto:
+                        scene.keyframe_insert(data_path="hdrio_rotation", index=2)
+                except Exception:
+                    pass
+                self.state = 'DRAG'
+                _STATE["spinning"] = False
+            elif etype in {'RIGHTMOUSE', 'ESC'} and pressed:
+                scene.hdrio_rotation = (0.0, 0.0, self.start_val)
+                self.state = 'DRAG'
+                _STATE["spinning"] = False
             return {'RUNNING_MODAL'}
 
         # ---- tool states (S radius / B brightness / F falloff / R rotate) ------
@@ -2311,7 +2489,7 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
         if self.drag_scrim:
             if etype == 'MOUSEMOVE' and has_pin:
                 pin = pins[idx]
-                pin.scrim_x, pin.scrim_y = scrim_offset_from_uv(pin, (mx - cx) / cw % 1.0,
+                pin.scrim_x, pin.scrim_y = scrim_offset_from_uv(_ViewPin(pin, spin), (mx - cx) / cw % 1.0,
                                                                 max(0.0, min(1.0, (my - cy) / ch)))
             elif etype == 'LEFTMOUSE' and event.value == 'RELEASE':
                 if has_pin:
@@ -2326,7 +2504,7 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
             if etype == 'MOUSEMOVE':
                 if self.dragging < len(pins):
                     pin = pins[self.dragging]
-                    pin.u = max(0.0, min(1.0, (mx - cx) / cw))
+                    pin.u = _unspin(max(0.0, min(1.0, (mx - cx) / cw)), spin)
                     pin.v = max(0.0, min(1.0, (my - cy) / ch))
             elif etype == 'LEFTMOUSE' and event.value == 'RELEASE':
                 if self.dragging < len(pins):
@@ -2368,7 +2546,7 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
             if on_canvas and event.ctrl:
                 new_pin = pins.add()
                 new_pin.name = f"Light {len(pins)}"
-                new_pin.u = (mx - cx) / cw
+                new_pin.u = _unspin((mx - cx) / cw, spin)
                 new_pin.v = (my - cy) / ch
                 move_pin_to(scene, len(pins) - 1, 0)   # new lights start in front
                 self.dragging = 0
@@ -2410,10 +2588,16 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
             if etype == 'HOME':
                 fit_canvas(scene, region)
                 return {'RUNNING_MODAL'}
+            if etype == 'Z':
+                self.state = 'SPIN'
+                self.start_x = mx
+                self.start_val = scene.hdrio_rotation[2]
+                _STATE["spinning"] = True
+                return {'RUNNING_MODAL'}
             if etype == 'I':   # add a textured light where the mouse is
                 bpy.ops.hdrio.add_image_light(
                     'INVOKE_DEFAULT',
-                    u=max(0.0, min(1.0, (mx - cx) / cw)) if on_canvas else 0.5,
+                    u=_unspin(max(0.0, min(1.0, (mx - cx) / cw)), spin) if on_canvas else 0.5,
                     v=max(0.0, min(1.0, (my - cy) / ch)) if on_canvas else 0.6)
                 return {'RUNNING_MODAL'}
             if has_pin:
@@ -2761,6 +2945,12 @@ class HDRIO_UL_preset_list(bpy.types.UIList):
         else:
             d = scene_data(item)
             n = len(d.get("pins", [])) if d else 0
+        if item.marker:
+            mk = context.scene.timeline_markers.get(item.marker)
+            sub = row.row()
+            sub.alert = mk is None
+            sub.label(text=item.marker if mk else f"{item.marker} (missing)",
+                      icon='MARKER_HLT' if mk else 'ERROR')
         sub = row.row()
         sub.active = False
         sub.label(text=f"{n} light{'s' if n != 1 else ''}")
@@ -2837,6 +3027,32 @@ class HDRIO_OT_scene_duplicate(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class HDRIO_OT_scene_marker(bpy.types.Operator):
+    bl_idname = "hdrio.scene_marker"
+    bl_label = "Add Marker for HDRI Scene"
+    bl_description = ("Add a timeline marker at the current frame and link the selected HDRI scene to it: "
+                      "from that frame on, playback and renders switch to this scene")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return 0 <= context.scene.hdrio_active_preset_index < len(context.scene.hdrio_presets)
+
+    def execute(self, context):
+        scene = context.scene
+        item = scene.hdrio_presets[scene.hdrio_active_preset_index]
+        names = {m.name for m in scene.timeline_markers}
+        name, k = item.name, 2
+        while name in names:
+            name = f"{item.name} {k}"
+            k += 1
+        mk = scene.timeline_markers.new(name, frame=scene.frame_current)
+        item.marker = mk.name
+        scene.hdrio_use_markers = True
+        self.report({'INFO'}, f"'{item.name}' starts at frame {mk.frame} (marker '{mk.name}')")
+        return {'FINISHED'}
+
+
 class HDRIO_OT_scene_revert(bpy.types.Operator):
     bl_idname = "hdrio.scene_revert"
     bl_label = "Revert HDRI Scene"
@@ -2887,7 +3103,8 @@ class HDRIO_OT_export_json(bpy.types.Operator):
         cur = scene.hdrio_scene_current
         active = 0   # the scene you are working on: the import opens this one
         if self.which == 'ALL' and len(scene.hdrio_presets):
-            scenes = [{"name": s.name, "data": scene_data(s) or empty_setup()} for s in scene.hdrio_presets]
+            scenes = [{"name": s.name, "marker": s.marker, "data": scene_data(s) or empty_setup()}
+                      for s in scene.hdrio_presets]
             active = cur if 0 <= cur < len(scenes) else 0
         else:
             name = scene.hdrio_presets[cur].name if 0 <= cur < len(scene.hdrio_presets) else "Setup"
@@ -2940,6 +3157,7 @@ class HDRIO_OT_import_json(bpy.types.Operator):
         first = None
         for s in scenes:
             idx = add_scene_item(scene, s.get("name", "Imported"), s.get("data", empty_setup()))
+            scene.hdrio_presets[idx].marker = s.get("marker", "") or ""
             first = idx if first is None else first
         if first is None:
             return {'CANCELLED'}
@@ -3126,6 +3344,16 @@ class HDRIO_PT_scenes(_HDRIPanel, bpy.types.Panel):
         row.operator("hdrio.export_json", icon='EXPORT', text="Export")
         if not len(scene.hdrio_presets):
             layout.label(text="Click + to store this setup as a scene", icon='INFO')
+            return
+        idx = scene.hdrio_active_preset_index
+        if 0 <= idx < len(scene.hdrio_presets):
+            box = layout.box()
+            box.prop(scene, "hdrio_use_markers")
+            sub = box.column()
+            sub.active = scene.hdrio_use_markers
+            row = sub.row(align=True)
+            row.prop_search(scene.hdrio_presets[idx], "marker", scene, "timeline_markers", text="", icon='MARKER_HLT')
+            row.operator("hdrio.scene_marker", icon='ADD', text="")
 
 
 class HDRIO_PT_background(_HDRIPanel, bpy.types.Panel):
@@ -3152,7 +3380,8 @@ class HDRIO_PT_background(_HDRIPanel, bpy.types.Panel):
         col.prop(scene, "hdrio_lights_strength")
         col.prop(scene, "hdrio_strength")
         layout.prop(scene, "hdrio_blur")
-        layout.prop(scene, "hdrio_rotation")
+        layout.prop(scene, "hdrio_rotation", index=2, text="Rotation")
+        layout.prop(scene, "hdrio_show_rotation")
 
 
 class HDRIO_PT_camera(_HDRIPanel, bpy.types.Panel):
@@ -3330,7 +3559,7 @@ class HDRIO_PT_output(_HDRIPanel, bpy.types.Panel):
 # =============================================================================
 classes = (
     HDRIOPinItem, HDRIOPresetItem, HDRIO_UL_pin_list, HDRIO_UL_preset_list,
-    HDRIO_OT_scene_add, HDRIO_OT_scene_remove, HDRIO_OT_scene_duplicate, HDRIO_OT_scene_revert,
+    HDRIO_OT_scene_add, HDRIO_OT_scene_remove, HDRIO_OT_scene_duplicate, HDRIO_OT_scene_revert, HDRIO_OT_scene_marker,
     HDRIO_OT_export_json, HDRIO_OT_import_json, HDRIO_OT_bake,
     HDRIO_OT_add_pin, HDRIO_OT_remove_pin, HDRIO_OT_rebuild, HDRIO_OT_refresh_map, HDRIO_OT_import_cycles, HDRIO_OT_color_picker, HDRIO_OT_move_pin,
     HDRIO_OT_refresh_preview, HDRIO_OT_add_image_light, HDRIO_OT_key_pin, HDRIO_OT_unkey_pin,
@@ -3346,6 +3575,7 @@ _SCENE_PROPS = (
     "hdrio_lights_strength", "hdrio_show_preview", "hdrio_preview_live", "hdrio_blur", "hdrio_rotation", "hdrio_canvas_init", "hdrio_cam_mode",
     "hdrio_cam_color", "hdrio_pins", "hdrio_active_pin_index", "hdrio_canvas_x", "hdrio_canvas_y",
     "hdrio_canvas_w", "hdrio_key_only_changed", "hdrio_map_res", "hdrio_map_live_res", "hdrio_presets", "hdrio_active_preset_index", "hdrio_scene_current",
+    "hdrio_show_rotation", "hdrio_use_markers",
 )
 
 _HANDLERS = (
@@ -3392,9 +3622,17 @@ def register():
                                   "Degrees; the result is noisy until enough render samples accumulate"),
         default=0.0, min=0.0, max=90.0, precision=2, update=on_update)
     S.hdrio_rotation = FloatVectorProperty(
-        name="Rotation", description="Rotate the whole HDRI (base image and lights) on X, Y and Z",
+        name="Rotation", description="Spin the whole HDRI (base image and lights) around the vertical axis "
+                                     "(only Z is used)",
         subtype='EULER', unit='ROTATION', size=3, default=(0.0, 0.0, 0.0), update=on_update)
     S.hdrio_canvas_init = BoolProperty(default=False)
+    S.hdrio_show_rotation = BoolProperty(
+        name="Show Rotation in Editor", default=True,
+        description="Show the HDRI rotation in the 2D editor (Z spin) and in the preview",
+        update=_on_show_rotation)
+    S.hdrio_use_markers = BoolProperty(
+        name="Switch Scenes at Markers", default=True,
+        description="During playback and rendering, switch to the HDRI scene linked to the last marker reached")
     S.hdrio_key_only_changed = BoolProperty(
         name="Only Changed", default=True,
         description="Key Light (and auto-key in the 2D editor) only key the properties whose value changed")
