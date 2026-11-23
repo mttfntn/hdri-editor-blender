@@ -1,14 +1,25 @@
-bl_info = {
-    "name": "Real-Time HDRI Editor Pro (Octane)",
-    "author": "Your Name",
-    "version": (1, 3),
-    "blender": (5, 1, 0),
-    "location": "Shader Editor (World) > Sidebar (N) > HDRI Octane",
-    "description": "Paint light spots on a 2D equirectangular map and see them live in the Octane world",
-    "category": "Lighting",
-}
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""HDRI Editor: paint studio lighting on a 2D equirectangular map and see it live in Blender's World.
+
+Adds an "HDRI Editor" tab to the Shader Editor sidebar (World). How the pieces fit together:
+
+1. Data: every light is an ``HDRIPinItem`` in ``scene.hdri_pins``; background, strengths, rotation,
+   camera visibility are ``scene.hdri_*`` properties. HDRI scenes (``scene.hdri_presets``) store whole
+   setups as JSON (``preset_capture`` / ``preset_apply``) and can switch at timeline markers.
+2. World nodes: ``sync_world_nodes`` keeps the World node tree in step with that data. ``_rebuild``
+   builds one framed node network per light (only when the structure changes); ``_update_values``
+   pushes the values on every edit and frame change.
+3. Software renderer: ``evaluate_hdri`` repeats the same maths in numpy. It drives the sidebar preview
+   (``render_preview``), the EXR/HDR bake and, in the Octane version, the map Octane renders with.
+4. UI: the modal 2D editor (``HDRI_OT_modal_editor`` + ``_draw_callback``), the sidebar panels, and a
+   gapless preview drawn over two placeholder icons (``_draw_sidebar_preview``).
+
+The Octane version (hdri_editor_octane) is generated from this file by tools/make_octane.py:
+edit this file, then regenerate; never edit the generated one by hand.
+"""
 
 import math
+import os
 import time
 import bpy
 import bpy.utils.previews
@@ -19,6 +30,16 @@ from bpy.props import (
     BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
     FloatVectorProperty, IntProperty, PointerProperty, StringProperty,
 )
+
+def addon_version():
+    """Version string from blender_manifest.toml next to this file (the single source of truth)."""
+    import tomllib
+    try:
+        with open(os.path.join(os.path.dirname(__file__), "blender_manifest.toml"), "rb") as f:
+            return str(tomllib.load(f).get("version", ""))
+    except (OSError, ValueError):
+        return ""
+
 
 TAU = math.pi * 2.0
 HALF_PI = math.pi * 0.5
@@ -63,9 +84,9 @@ def pin_frame(pin):
 
 def view_spin(scene):
     """Horizontal shift (fraction of the map) that shows the world's Z rotation in the 2D editor."""
-    if not scene.hdrio_show_rotation:
+    if not scene.hdri_show_rotation:
         return 0.0
-    return (-scene.hdrio_rotation[2] / TAU) % 1.0
+    return (-scene.hdri_rotation[2] / TAU) % 1.0
 
 
 def _unspin(view_u, spin):
@@ -92,14 +113,10 @@ def rect_half_angles(pin, radius_deg):
 
 
 # =============================================================================
-#  OCTANE WORLD + LIVE HDRI MAP
+#  WORLD NODE SYNC
 # =============================================================================
-# Octane does not run Blender's shader nodes, so the add-on renders the HDRI map itself (the same numpy
-# maths as the preview and the bake, see evaluate_hdri) into a float image that the Octane world uses:
-#     Spherical projection -> RGB image (the map) -> Texture environment -> World Output (Environment)
-# While you edit, a fast low-resolution map is sent; once nothing changes for a moment the final
-# resolution is computed in small slices (Blender never freezes) and sent once.
 def _new(tree, idname, name, loc, parent=None, **props):
+    """Create a node with a name, location, parent frame (set first) and attribute values."""
     node = tree.nodes.new(idname)
     node.name = name
     if parent is not None:
@@ -110,7 +127,22 @@ def _new(tree, idname, name, loc, parent=None, **props):
     return node
 
 
+def _math(tree, op, name, loc, parent=None):
+    return _new(tree, 'ShaderNodeMath', name, loc, parent, operation=op)
+
+
+def _vmath(tree, op, name, loc, parent=None):
+    return _new(tree, 'ShaderNodeVectorMath', name, loc, parent, operation=op)
+
+
+def _map_range(tree, name, loc, parent=None):
+    node = _new(tree, 'ShaderNodeMapRange', name, loc, parent)
+    node.clamp = True
+    return node
+
+
 def _frame(tree, name, label, color, parent=None, label_size=20):
+    """Create a coloured, auto-shrinking NodeFrame at (0, 0) (so child locations stay absolute)."""
     fr = tree.nodes.new('NodeFrame')
     fr.name = name
     fr.label = label
@@ -124,32 +156,47 @@ def _frame(tree, name, label, color, parent=None, label_size=20):
     return fr
 
 
-FRAME_COLORS = {"out": (0.30, 0.18, 0.38), "ramps": (0.15, 0.32, 0.20)}
-OCT_PREFIX = "HDRIO_Oct"
-MAP_IMAGE = "HDRI Editor Map (Octane)"
+# ---- node graph layout --------------------------------------------------------
+NODE_COL = 260.0      # horizontal grid step
+NODE_ROW = 340.0      # vertical grid step (fits Map Range / unlinked vector inputs without overlap)
+LIGHT_GAP = 320.0     # empty space between two light frames
+SECTION_GAP = 140.0   # extra space between the sections inside a light frame
+LIGHTS_X = -1300.0    # left edge of the light column
+DIR_X = -3600.0       # left edge of the direction section
+
+FRAME_COLORS = {
+    "dir": (0.16, 0.24, 0.40), "base": (0.15, 0.32, 0.20), "light": (0.36, 0.27, 0.12),
+    "muted": (0.22, 0.22, 0.22), "out": (0.30, 0.18, 0.38),
+    "mask": (0.30, 0.24, 0.14), "tex": (0.18, 0.26, 0.30), "color": (0.32, 0.20, 0.16),
+    "blend": (0.24, 0.24, 0.30),
+}
 
 
-def octane_available():
-    """True when the Octane add-on is enabled (its node classes are registered)."""
-    try:
-        return bpy.types.Node.bl_rna_get_subclass_py("OctaneTextureEnvironment") is not None
-    except Exception:
-        return False
+def _uv_rows(pin):
+    """Rows of the Texture / Gradient / Scrim section: 2 for the light's own UVs, +1 for gradient or scrim."""
+    return (2 if (pin.image or pin.fill != 'SOLID') else 0) + (1 if pin.fill != 'SOLID' else 0)
+
+
+def _light_rows(pin):
+    """Grid rows used by one light frame: 3 for the mask, the texture/gradient rows, 2 for the colour."""
+    return 3 + _uv_rows(pin) + 2
 
 
 # ---- color ramps (gradients) ---------------------------------------------------
-# Ramps live in the world tree (Blender's gradient widget edits them directly; Octane ignores these
-# unconnected nodes). Each one carries a key: "bg" or the light's uid.
-_PENDING_RAMPS = {}   # key -> snapshot, applied on the next sync (used by scenes / JSON import)
+# Ramps live in the world tree (so Blender's own gradient widget edits them directly). A rebuild keeps
+# them: each ramp node carries a key ("bg" or the light's uid) and is restored after the tree is rebuilt.
+_PENDING_RAMPS = {}   # key -> snapshot, applied on the next rebuild (used by scenes / JSON import)
 
 
 def ramp_snapshot(node):
+    """ColorRamp of a node as plain data (interpolation, colour mode, stops) for storing in setups."""
     cr = node.color_ramp
     return {"interp": cr.interpolation, "mode": cr.color_mode,
             "stops": [[float(e.position), [float(c) for c in e.color]] for e in cr.elements]}
 
 
 def ramp_restore(node, snap):
+    """Rebuild a node's ColorRamp from ramp_snapshot() data (missing data -> black to white)."""
     cr = node.color_ramp
     stops = sorted(snap.get("stops") or [[0.0, [0, 0, 0, 1]], [1.0, [1, 1, 1, 1]]], key=lambda s: s[0])
     try:
@@ -171,46 +218,341 @@ RAMP_DEFAULTS = {
 }
 
 
+def _ramp_node(tree, name, key, loc, parent, saved, default):
+    """ColorRamp node keyed by `key` ('bg' or a light's uid), restored from `saved` or a default."""
+    node = _new(tree, 'ShaderNodeValToRGB', name, loc, parent)
+    node["hdri_key"] = key
+    ramp_restore(node, saved.get(key) or RAMP_DEFAULTS[default])
+    return node
+
+
 def find_ramp(scene, key):
-    """The ColorRamp node of the background ("bg") or of a light (its uid)."""
-    world = scene.world if scene else None
+    """The world ColorRamp node of the background ("bg") or of a light (its uid)."""
+    world = scene.world
     if world is None or not world.use_nodes or world.node_tree is None:
         return None
     for n in world.node_tree.nodes:
-        if n.bl_idname == 'ShaderNodeValToRGB' and n.get("hdrio_key") == key:
+        if n.bl_idname == 'ShaderNodeValToRGB' and n.get("hdri_key") == key:
             return n
     return None
 
 
-def _ensure_ramp(scene, key, default):
-    node = find_ramp(scene, key)
-    if node is None:
-        tree = scene.world.node_tree
-        fr = tree.nodes.get(OCT_PREFIX + "Ramps") or _frame(tree, OCT_PREFIX + "Ramps",
-                                                            "HDRI Editor gradients", FRAME_COLORS["ramps"])
-        count = sum(1 for n in tree.nodes if n.get("hdrio_key"))
-        node = _new(tree, 'ShaderNodeValToRGB', OCT_PREFIX + "Ramp_" + key, (0.0, -700.0 - 300.0 * count), fr)
-        node.label = "Background gradient" if key == "bg" else "Light gradient"
-        node["hdrio_key"] = key
-        ramp_restore(node, RAMP_DEFAULTS[default])
-    return node
+def _light_label(pin, i):
+    return f"Light {i + 1}: {pin.name}" + ("  (muted)" if pin.mute else "")
 
 
-def _sync_ramps(scene):
-    """Create the ramps the setup needs, apply pending ones, drop ramps of deleted lights."""
-    tree = scene.world.node_tree
-    if scene.hdrio_bg_mode == 'GRADIENT':
-        _ensure_ramp(scene, "bg", "bg")
-    for pin in scene.hdrio_pins:
-        if pin.fill == 'GRADIENT':
-            node = _ensure_ramp(scene, pin.uid, "light")
-            node.label = f"Gradient: {pin.name}"
-    for key, snap in list(_PENDING_RAMPS.items()):
-        ramp_restore(_ensure_ramp(scene, key, "bg" if key == "bg" else "light"), snap)
+def _rebuild(scene, tree):
+    """Rebuild node structure (only when lights are added/removed or shape / base / camera mode changes).
+    Layout, left to right: Direction | Base + one frame per light (stacked in chain order) | Output."""
+    old_img = None
+    saved = {}
+    for n in tree.nodes:
+        if n.bl_idname == 'ShaderNodeTexEnvironment' and n.image:
+            old_img = n.image
+        elif n.bl_idname == 'ShaderNodeValToRGB' and n.get("hdri_key"):
+            saved[n["hdri_key"]] = ramp_snapshot(n)
+    saved.update(_PENDING_RAMPS)
     _PENDING_RAMPS.clear()
-    keep = {"bg"} | {p.uid for p in scene.hdrio_pins}
-    for n in [n for n in tree.nodes if n.get("hdrio_key") and n["hdrio_key"] not in keep]:
-        tree.nodes.remove(n)
+    tree.nodes.clear()
+    link = tree.links.new
+    C, R = NODE_COL, NODE_ROW
+
+    # ---- direction: world rotation (3 axes) -> optional blur jitter -> normalise
+    fdir = _frame(tree, "HDRI_F_Dir", "Direction: Rotation & Blur", FRAME_COLORS["dir"])
+    dx = DIR_X
+    texco = _new(tree, 'ShaderNodeTexCoord', "HDRI_TexCoord", (dx, 0), fdir)
+    mapping = _new(tree, 'ShaderNodeMapping', "HDRI_Map", (dx + C, 0), fdir, vector_type='TEXTURE')
+    link(texco.outputs['Object'], mapping.inputs[0])
+    noise = _new(tree, 'ShaderNodeTexWhiteNoise', "HDRI_Noise", (dx + 2 * C, -R), fdir, noise_dimensions='3D')
+    link(mapping.outputs[0], noise.inputs['Vector'])
+    nsub = _vmath(tree, 'SUBTRACT', "HDRI_NSub", (dx + 3 * C, -R), fdir)
+    nsub.inputs[1].default_value = (0.5, 0.5, 0.5)
+    link(noise.outputs['Color'], nsub.inputs[0])
+    nscl = _vmath(tree, 'SCALE', "HDRI_NScale", (dx + 4 * C, -R), fdir)
+    link(nsub.outputs[0], nscl.inputs[0])
+    nadd = _vmath(tree, 'ADD', "HDRI_NAdd", (dx + 5 * C, 0), fdir)
+    link(mapping.outputs[0], nadd.inputs[0])
+    link(nscl.outputs[0], nadd.inputs[1])
+    norm = _vmath(tree, 'NORMALIZE', "HDRI_Norm", (dx + 6 * C, 0), fdir)
+    link(nadd.outputs[0], norm.inputs[0])
+
+    # ---- base image / colour, with its own strength (independent from the lights)
+    mode = scene.hdri_bg_mode
+    fbase = _frame(tree, "HDRI_F_Base", {'IMAGE': "Base Image", 'GRADIENT': "Base Gradient"}.get(mode, "Base Color"),
+                   FRAME_COLORS["base"])
+    lx = LIGHTS_X
+    bx = lx + (3 * C if mode == 'GRADIENT' else 0)   # x of the base colour node
+    if mode == 'IMAGE':
+        base = _new(tree, 'ShaderNodeTexEnvironment', "HDRI_Env", (lx, 0), fbase)
+        link(norm.outputs[0], base.inputs['Vector'])
+        if scene.hdri_image is None and old_img is not None:
+            scene.hdri_image = old_img  # guarded by _SYNCING, no recursion
+    elif mode == 'GRADIENT':
+        # vertical gradient: elevation of the direction -> 0 at the bottom (nadir), 1 at the top (zenith)
+        gsep = _new(tree, 'ShaderNodeSeparateXYZ', "HDRI_BGSep", (lx, 0), fbase)
+        link(norm.outputs[0], gsep.inputs[0])
+        gasin = _math(tree, 'ARCSINE', "HDRI_BGAsin", (lx + C, 0), fbase)
+        link(gsep.outputs[2], gasin.inputs[0])
+        gv = _math(tree, 'MULTIPLY_ADD', "HDRI_BGv", (lx + 2 * C, 0), fbase)
+        gv.inputs[1].default_value = 1.0 / math.pi
+        gv.inputs[2].default_value = 0.5
+        link(gasin.outputs[0], gv.inputs[0])
+        base = _ramp_node(tree, "HDRI_BGRamp", "bg", (bx, 0), fbase, saved, "bg")
+        link(gv.outputs[0], base.inputs[0])
+    else:
+        base = _new(tree, 'ShaderNodeRGB', "HDRI_Base", (lx, 0), fbase)
+    base_str = _new(tree, 'ShaderNodeMixRGB', "HDRI_BaseStr", (bx + 1.5 * C, 0), fbase, blend_type='MULTIPLY')
+    base_str.inputs[0].default_value = 1.0
+    link(base.outputs[0], base_str.inputs[1])
+
+    prev = base_str
+    top = -1.5 * R   # top of the first light frame
+    # z-order: the FIRST light in the list is on top, so the chain starts from the last (bottom) light
+    for i in reversed(range(len(scene.hdri_pins))):
+        pin = scene.hdri_pins[i]
+        p = f"HDRI_P{i}_"
+        y = top
+        rows = _light_rows(pin)
+
+        def X(col):
+            return lx + col * C
+
+        crow = 3 + _uv_rows(pin)   # first row of the colour section
+
+        def Y(row, crow=crow):
+            gaps = (row >= 3) + (crow > 3 and row >= crow)
+            return y - row * R - gaps * SECTION_GAP
+
+        flight = _frame(tree, p + "frame", _light_label(pin, i),
+                        FRAME_COLORS["muted" if pin.mute else "light"], label_size=24)
+        fmask = _frame(tree, p + "f_mask", "Shape Mask", FRAME_COLORS["mask"], flight, 16)
+        fcol = _frame(tree, p + "f_color", "Color & Brightness", FRAME_COLORS["color"], flight, 16)
+        fblend = _frame(tree, p + "f_blend", "Blend", FRAME_COLORS["blend"], flight, 16)
+
+        # light frame: dot products with centre / east / north of the light
+        dotc = _vmath(tree, 'DOT_PRODUCT', p + "dotc", (X(0), Y(0)), fmask)
+        dote = _vmath(tree, 'DOT_PRODUCT', p + "dote", (X(0), Y(1)), fmask)
+        dotn = _vmath(tree, 'DOT_PRODUCT', p + "dotn", (X(0), Y(2)), fmask)
+        for d in (dotc, dote, dotn):
+            link(norm.outputs[0], d.inputs[0])
+
+        if pin.shape == 'CIRCLE':
+            # elliptical angular distance from the centre (aspect = 1 -> true circle)
+            ang = _math(tree, 'ARCCOSINE', p + "ang", (X(1), Y(0)), fmask)
+            link(dotc.outputs['Value'], ang.inputs[0])
+            xs = _math(tree, 'DIVIDE', p + "xs", (X(1), Y(1)), fmask)
+            link(dote.outputs['Value'], xs.inputs[0])
+            comb1 = _new(tree, 'ShaderNodeCombineXYZ', p + "comb1", (X(2), Y(1)), fmask)
+            link(xs.outputs[0], comb1.inputs[0])
+            link(dotn.outputs['Value'], comb1.inputs[1])
+            comb0 = _new(tree, 'ShaderNodeCombineXYZ', p + "comb0", (X(2), Y(2)), fmask)
+            link(dote.outputs['Value'], comb0.inputs[0])
+            link(dotn.outputs['Value'], comb0.inputs[1])
+            len1 = _vmath(tree, 'LENGTH', p + "len1", (X(3), Y(1)), fmask)
+            link(comb1.outputs[0], len1.inputs[0])
+            len0 = _vmath(tree, 'LENGTH', p + "len0", (X(3), Y(2)), fmask)
+            link(comb0.outputs[0], len0.inputs[0])
+            den = _math(tree, 'MAXIMUM', p + "den", (X(4), Y(2)), fmask)
+            link(len0.outputs['Value'], den.inputs[0])
+            den.inputs[1].default_value = 1e-6
+            ratio = _math(tree, 'DIVIDE', p + "ratio", (X(5), Y(1)), fmask)
+            link(len1.outputs['Value'], ratio.inputs[0])
+            link(den.outputs[0], ratio.inputs[1])
+            ell = _math(tree, 'MULTIPLY', p + "ell", (X(6), Y(0)), fmask)
+            link(ang.outputs[0], ell.inputs[0])
+            link(ratio.outputs[0], ell.inputs[1])
+            mr = _map_range(tree, p + "mr", (X(7), Y(0)), fmask)
+            link(ell.outputs[0], mr.inputs[0])
+            mask = mr.outputs[0]
+        else:
+            # flat rectangular panel seen from the centre of the sphere (true projection, straight edges)
+            abs_e = _math(tree, 'ABSOLUTE', p + "abse", (X(1), Y(1)), fmask)
+            link(dote.outputs['Value'], abs_e.inputs[0])
+            abs_n = _math(tree, 'ABSOLUTE', p + "absn", (X(1), Y(2)), fmask)
+            link(dotn.outputs['Value'], abs_n.inputs[0])
+            a_w = _math(tree, 'ARCTAN2', p + "aw", (X(2), Y(1)), fmask)
+            link(abs_e.outputs[0], a_w.inputs[0])
+            link(dotc.outputs['Value'], a_w.inputs[1])
+            a_h = _math(tree, 'ARCTAN2', p + "ah", (X(2), Y(2)), fmask)
+            link(abs_n.outputs[0], a_h.inputs[0])
+            link(dotc.outputs['Value'], a_h.inputs[1])
+            mr_w = _map_range(tree, p + "mrw", (X(3), Y(1)), fmask)
+            link(a_w.outputs[0], mr_w.inputs[0])
+            mr_h = _map_range(tree, p + "mrh", (X(3), Y(2)), fmask)
+            link(a_h.outputs[0], mr_h.inputs[0])
+            both = _math(tree, 'MINIMUM', p + "min", (X(4), Y(1)), fmask)
+            link(mr_w.outputs[0], both.inputs[0])
+            link(mr_h.outputs[0], both.inputs[1])
+            mask = both.outputs[0]
+
+        # light UVs (0..1 across the light, equidistant for circles, flat for rectangles): used by the
+        # optional texture and by the gradient / scrim fill
+        tex = grad = None
+        if pin.image or pin.fill != 'SOLID':
+            ftex = _frame(tree, p + "f_tex", "Texture / Gradient / Scrim", FRAME_COLORS["tex"], flight, 16)
+            if pin.shape == 'CIRCLE':
+                tk = _math(tree, 'DIVIDE', p + "tk", (X(1), Y(3)), ftex)
+                link(ang.outputs[0], tk.inputs[0])
+                link(den.outputs[0], tk.inputs[1])
+                tx = _math(tree, 'MULTIPLY', p + "tx", (X(2), Y(3)), ftex)
+                link(dote.outputs['Value'], tx.inputs[0])
+                link(tk.outputs[0], tx.inputs[1])
+                ty = _math(tree, 'MULTIPLY', p + "ty", (X(2), Y(4)), ftex)
+                link(dotn.outputs['Value'], ty.inputs[0])
+                link(tk.outputs[0], ty.inputs[1])
+            else:
+                tz = _math(tree, 'MAXIMUM', p + "tz", (X(1), Y(3)), ftex)
+                link(dotc.outputs['Value'], tz.inputs[0])
+                tz.inputs[1].default_value = 1e-3
+                tx = _math(tree, 'DIVIDE', p + "tx", (X(2), Y(3)), ftex)
+                link(dote.outputs['Value'], tx.inputs[0])
+                link(tz.outputs[0], tx.inputs[1])
+                ty = _math(tree, 'DIVIDE', p + "ty", (X(2), Y(4)), ftex)
+                link(dotn.outputs['Value'], ty.inputs[0])
+                link(tz.outputs[0], ty.inputs[1])
+            tu = _math(tree, 'MULTIPLY_ADD', p + "tu", (X(3), Y(3)), ftex)
+            tu.inputs[2].default_value = 0.5
+            link(tx.outputs[0], tu.inputs[0])
+            tv = _math(tree, 'MULTIPLY_ADD', p + "tv", (X(3), Y(4)), ftex)
+            tv.inputs[2].default_value = 0.5
+            link(ty.outputs[0], tv.inputs[0])
+            tuv = _new(tree, 'ShaderNodeCombineXYZ', p + "tuv", (X(4), Y(3)), ftex)
+            link(tu.outputs[0], tuv.inputs[0])
+            link(tv.outputs[0], tuv.inputs[1])
+            if pin.image:
+                tex = _new(tree, 'ShaderNodeTexImage', p + "tex", (X(5), Y(3)), ftex,
+                           extension='EXTEND', interpolation='Linear')
+                link(tuv.outputs[0], tex.inputs['Vector'])
+                talpha = _math(tree, 'MULTIPLY', p + "ta", (X(6.3), Y(3)), ftex)   # texture alpha shapes the light
+                link(mask, talpha.inputs[0])
+                link(tex.outputs['Alpha'], talpha.inputs[1])
+                mask = talpha.outputs[0]
+            if pin.fill == 'GRADIENT':
+                # gradient position: across (U), along (V) or out from the centre (radial)
+                if pin.gradient_type == 'RADIAL':
+                    gsub = _vmath(tree, 'SUBTRACT', p + "gsub", (X(1), Y(5)), ftex)
+                    gsub.inputs[1].default_value = (0.5, 0.5, 0.0)
+                    link(tuv.outputs[0], gsub.inputs[0])
+                    glen = _vmath(tree, 'LENGTH', p + "glen", (X(2), Y(5)), ftex)
+                    link(gsub.outputs[0], glen.inputs[0])
+                    gmul = _math(tree, 'MULTIPLY', p + "gmul", (X(3), Y(5)), ftex)
+                    gmul.inputs[1].default_value = 2.0
+                    link(glen.outputs['Value'], gmul.inputs[0])
+                    gpos = gmul.outputs[0]
+                elif pin.gradient_type == 'VERTICAL':
+                    gpos = tv.outputs[0]
+                else:
+                    gpos = tu.outputs[0]
+                grad = _ramp_node(tree, p + "ramp", pin.uid, (X(4), Y(5)), ftex, saved, "light")
+                link(gpos, grad.inputs[0])
+                galpha = _math(tree, 'MULTIPLY', p + "ga", (X(6.3), Y(5)), ftex)   # gradient alpha shapes it too
+                link(mask, galpha.inputs[0])
+                link(grad.outputs['Alpha'], galpha.inputs[1])
+                mask = galpha.outputs[0]
+            elif pin.fill == 'SCRIM':
+                # scrim: soft hotspot centred on the offset point; the light's area still cuts it off.
+                # distance in units of the light's half-height (u corrected by the aspect -> round hotspot)
+                ssub = _vmath(tree, 'SUBTRACT', p + "ssub", (X(1), Y(5)), ftex)
+                link(tuv.outputs[0], ssub.inputs[0])
+                smul = _vmath(tree, 'MULTIPLY', p + "smul", (X(2), Y(5)), ftex)
+                link(ssub.outputs[0], smul.inputs[0])
+                slen = _vmath(tree, 'LENGTH', p + "slen", (X(3), Y(5)), ftex)
+                link(smul.outputs[0], slen.inputs[0])
+                smr = _map_range(tree, p + "smr", (X(4.5), Y(5)), ftex)
+                link(slen.outputs['Value'], smr.inputs[0])
+                sm = _math(tree, 'MULTIPLY', p + "ss", (X(6.3), Y(5)), ftex)
+                link(mask, sm.inputs[0])
+                link(smr.outputs[0], sm.inputs[1])
+                mask = sm.outputs[0]
+
+        # mute switch (1 = on, 0 = muted)
+        en = _math(tree, 'MULTIPLY', p + "en", (X(8.5), Y(0)), fblend)
+        link(mask, en.inputs[0])
+        mask = en.outputs[0]
+
+        # light colour and brightness (tinted by the texture and the gradient colours)
+        col = _new(tree, 'ShaderNodeRGB', p + "col", (X(0), Y(crow)), fcol)
+        src = col.outputs[0]
+        if tex:
+            tcol = _new(tree, 'ShaderNodeMixRGB', p + "tcol", (X(1), Y(crow)), fcol, blend_type='MULTIPLY')
+            tcol.inputs[0].default_value = 1.0
+            link(tex.outputs['Color'], tcol.inputs[1])
+            link(src, tcol.inputs[2])
+            src = tcol.outputs[0]
+        if grad:
+            gcol = _new(tree, 'ShaderNodeMixRGB', p + "gcol", (X(2), Y(crow)), fcol, blend_type='MULTIPLY')
+            gcol.inputs[0].default_value = 1.0
+            link(grad.outputs['Color'], gcol.inputs[1])
+            link(src, gcol.inputs[2])
+            src = gcol.outputs[0]
+        bri = _new(tree, 'ShaderNodeMixRGB', p + "bri", (X(3), Y(crow)), fcol, blend_type='MULTIPLY')
+        bri.inputs[0].default_value = 1.0
+        link(src, bri.inputs[1])
+
+        # "Light" mode: dark colours ABSORB light. absorb amount = 1 - max(r, g, b) of the colour,
+        # so a black light removes light under it, a white one removes nothing (and just adds).
+        asep = _new(tree, 'ShaderNodeSeparateXYZ', p + "asep", (X(1), Y(crow + 1)), fcol)
+        link(src, asep.inputs[0])
+        mx1 = _math(tree, 'MAXIMUM', p + "amx1", (X(2), Y(crow + 1)), fcol)
+        link(asep.outputs[0], mx1.inputs[0])
+        link(asep.outputs[1], mx1.inputs[1])
+        mx2 = _math(tree, 'MAXIMUM', p + "amx2", (X(3), Y(crow + 1)), fcol)
+        link(mx1.outputs[0], mx2.inputs[0])
+        link(asep.outputs[2], mx2.inputs[1])
+        inv = _math(tree, 'MULTIPLY_ADD', p + "ainv", (X(4), Y(crow + 1)), fcol)
+        inv.use_clamp = True
+        inv.inputs[1].default_value = -1.0
+        inv.inputs[2].default_value = 1.0
+        link(mx2.outputs[0], inv.inputs[0])
+        amode = _math(tree, 'MULTIPLY', p + "amode", (X(5), Y(crow + 1)), fcol)   # 1 in Light mode, 0 otherwise
+        link(inv.outputs[0], amode.inputs[0])
+
+        amask = _math(tree, 'MULTIPLY', p + "amask", (X(8.5), Y(1)), fblend)
+        link(mask, amask.inputs[0])
+        link(amode.outputs[0], amask.inputs[1])
+        absorb = _new(tree, 'ShaderNodeMixRGB', p + "abs", (X(9.5), Y(0)), fblend, blend_type='MULTIPLY')
+        absorb.inputs[2].default_value = (0.0, 0.0, 0.0, 1.0)
+        link(amask.outputs[0], absorb.inputs[0])
+        link(prev.outputs[0], absorb.inputs[1])
+
+        comb = _new(tree, 'ShaderNodeMixRGB', p + "mix", (X(10.5), Y(0)), fblend, blend_type='ADD')
+        link(mask, comb.inputs[0])
+        link(absorb.outputs[0], comb.inputs[1])
+        link(bri.outputs[0], comb.inputs[2])
+        prev = comb
+        top = Y(rows) - LIGHT_GAP
+
+    # ---- output (next to the end of the light chain)
+    fout = _frame(tree, "HDRI_F_Out", "World Output", FRAME_COLORS["out"])
+    ox = lx + 12 * C
+    oy = prev.location[1] if prev is not base_str else 0.0
+    bg = _new(tree, 'ShaderNodeBackground', "HDRI_BG", (ox, oy), fout)
+    out = _new(tree, 'ShaderNodeOutputWorld', "HDRI_Out", (ox + 2 * C, oy), fout)
+    if scene.hdri_cam_mode == 'COLOR':
+        # Light Path > Is Camera Ray drives a Mix Shader: camera sees a flat colour, everything else sees the HDRI
+        lp = _new(tree, 'ShaderNodeLightPath', "HDRI_LightPath", (ox, oy + 1.6 * R), fout)
+        cam_bg = _new(tree, 'ShaderNodeBackground', "HDRI_CamBG", (ox, oy - 0.7 * R), fout)
+        mix = _new(tree, 'ShaderNodeMixShader', "HDRI_CamMix", (ox + C, oy), fout)
+        link(lp.outputs['Is Camera Ray'], mix.inputs[0])
+        link(bg.outputs[0], mix.inputs[1])
+        link(cam_bg.outputs[0], mix.inputs[2])
+        link(mix.outputs[0], out.inputs[0])
+    else:
+        link(bg.outputs[0], out.inputs[0])
+
+    link(prev.outputs[0], bg.inputs['Color'])
+
+
+def _set_falloff_range(mr, outer, inner, gap, curve):
+    """Map Range: value == outer -> 0, value == inner -> 1 (inner < outer), clamped."""
+    inner = min(inner, outer - gap)
+    mr.inputs[1].default_value = outer
+    mr.inputs[2].default_value = inner
+    mr.inputs[3].default_value = 0.0
+    mr.inputs[4].default_value = 1.0
+    interp = CURVE_TO_INTERP.get(curve, 'LINEAR')
+    if mr.interpolation_type != interp:
+        mr.interpolation_type = interp
 
 
 def light_uv_scale(pin):
@@ -270,258 +612,145 @@ def scrim_offset_from_uv(pin, u, v):
     return (max(-1.5, min(1.5, 2.0 * x * mul_u)), max(-1.5, min(1.5, 2.0 * y * mul_v)))
 
 
-# ---- Octane world graph --------------------------------------------------------
-def map_image():
-    img = bpy.data.images.get(MAP_IMAGE)
-    if img is None:
-        img = bpy.data.images.new(MAP_IMAGE, 1024, 512, alpha=False, float_buffer=True)
-    return img
+def _update_values(scene, tree):
+    """Cheap in-place update of all node values (runs while dragging / on every frame change)."""
+    nodes = tree.nodes
+    bg = nodes.get("HDRI_BG")
+    if bg:
+        bg.inputs[1].default_value = scene.hdri_strength
+    cam = nodes.get("HDRI_CamBG")
+    if cam:
+        cam.inputs[0].default_value = tuple(scene.hdri_cam_color)
+    m = nodes.get("HDRI_Map")
+    if m:
+        m.inputs[2].default_value = (0.0, 0.0, scene.hdri_rotation[2])   # spin only (no tilt)
+    n = nodes.get("HDRI_NScale")
+    if n:
+        n.inputs[3].default_value = 2.0 * math.radians(scene.hdri_blur)
+    env = nodes.get("HDRI_Env")
+    if env and env.image != scene.hdri_image:
+        env.image = scene.hdri_image
+    base = nodes.get("HDRI_Base")
+    if base:
+        base.outputs[0].default_value = tuple(scene.hdri_base_color)
+    bs = nodes.get("HDRI_BaseStr")
+    if bs:
+        k = scene.hdri_base_strength
+        bs.inputs[2].default_value = (k, k, k, 1.0)
 
+    for i, pin in enumerate(scene.hdri_pins):
+        p = f"HDRI_P{i}_"
+        k = pin.intensity * scene.hdri_lights_strength
+        fr = nodes.get(p + "frame")
+        if fr:
+            label = _light_label(pin, i)
+            if fr.label != label:
+                fr.label = label
+                fr.color = FRAME_COLORS["muted" if pin.mute else "light"]
+        n = nodes.get(p + "col")
+        if n:
+            n.outputs[0].default_value = (pin.color[0], pin.color[1], pin.color[2], 1.0)
+        n = nodes.get(p + "bri")
+        if n:
+            n.inputs[2].default_value = (k, k, k, 1.0)
+        n = nodes.get(p + "en")
+        if n:
+            n.inputs[1].default_value = 0.0 if pin.mute else 1.0
+        tex = nodes.get(p + "tex")
+        if tex and tex.image != pin.image:
+            tex.image = pin.image
+        mul_u, mul_v = light_uv_scale(pin)
+        n = nodes.get(p + "tu")
+        if n:
+            n.inputs[1].default_value = mul_u
+        n = nodes.get(p + "tv")
+        if n:
+            n.inputs[1].default_value = mul_v
+        n = nodes.get(p + "ssub")
+        if n:
+            n.inputs[1].default_value = (0.5 + 0.5 * pin.scrim_x, 0.5 + 0.5 * pin.scrim_y, 0.0)
+        n = nodes.get(p + "smul")
+        if n:
+            n.inputs[1].default_value = (2.0 * pin.aspect, 2.0, 0.0)
+        n = nodes.get(p + "smr")
+        if n:
+            outer, inner = scrim_range(pin)
+            n.inputs[1].default_value = outer
+            n.inputs[2].default_value = inner
+            n.inputs[3].default_value = pin.scrim_base
+            n.inputs[4].default_value = 1.0
+            interp = CURVE_TO_INTERP.get(pin.falloff_curve, 'LINEAR')
+            if n.interpolation_type != interp:
+                n.interpolation_type = interp
+        n = nodes.get(p + "amode")
+        if n:
+            n.inputs[1].default_value = 1.0 if pin.blend_mode == 'LIGHT' else 0.0
+        n = nodes.get(p + "mix")
+        mode_type = 'ADD' if pin.blend_mode == 'LIGHT' else pin.blend_mode
+        if n and n.blend_type != mode_type:
+            n.blend_type = mode_type
 
-def build_octane_world(scene):
-    """(Re)create the add-on's Octane nodes in the world. Other nodes are left alone."""
-    tree = scene.world.node_tree
-    for n in [n for n in tree.nodes if n.name.startswith(OCT_PREFIX) and not n.get("hdrio_key")
-              and n.name != OCT_PREFIX + "Ramps"]:
-        tree.nodes.remove(n)
-    others = [n for n in tree.nodes if not n.name.startswith(OCT_PREFIX) and n.bl_idname != 'NodeFrame']
-    x = max((n.location[0] for n in others), default=0.0) + 500.0
-    fr = _frame(tree, OCT_PREFIX + "Frame", "HDRI Editor (Octane)", FRAME_COLORS["out"], label_size=24)
-    sph = _new(tree, "OctaneSpherical", OCT_PREFIX + "Spherical", (x, -220.0), fr)
-    img = _new(tree, "OctaneRGBImage", OCT_PREFIX + "Map", (x + 300.0, 0.0), fr)
-    env = _new(tree, "OctaneTextureEnvironment", OCT_PREFIX + "Env", (x + 650.0, 0.0), fr)
-    out = _new(tree, "OctaneEditorWorldOutputNode", OCT_PREFIX + "Out", (x + 1000.0, 0.0), fr)
-    link = tree.links.new
-    link(sph.outputs[0], img.inputs["Projection"])
-    link(img.outputs[0], env.inputs["Texture"])
-    link(env.outputs[0], out.inputs["Environment"])
-    img.image = map_image()
-    img.label = "HDRI Editor map"
-    if "Legacy gamma" in img.inputs:
-        img.inputs["Legacy gamma"].default_value = 1.0   # the map is linear HDR data
-    if scene.hdrio_cam_mode == 'COLOR':
-        # camera rays see a flat colour (Octane's Visible Environment); lighting still uses the map
-        col = _new(tree, "OctaneRGBColor", OCT_PREFIX + "CamColor", (x + 300.0, -450.0), fr)
-        venv = _new(tree, "OctaneTextureEnvironment", OCT_PREFIX + "CamEnv", (x + 650.0, -450.0), fr)
-        link(col.outputs[0], venv.inputs["Texture"])
-        link(venv.outputs[0], out.inputs["Visible Environment"])
-    for n in tree.nodes:   # ours is the active Octane world output (only touched when it must change:
-        if n.bl_idname == "OctaneEditorWorldOutputNode" and n.active != (n == out):   # Octane's callback
-            try:                                                                       # for it is noisy)
-                n.active = (n == out)
-            except Exception:
-                pass
-    tree["hdrio_oct_sig"] = scene.hdrio_cam_mode
+        _, _, c, e, nn = pin_frame(pin)
+        for suffix, vec in (("dotc", c), ("dote", e), ("dotn", nn)):
+            n = nodes.get(p + suffix)
+            if n:
+                n.inputs[1].default_value = vec
+        inner_s, outer_s = falloff_scales(pin)
 
-
-def update_octane_values(scene, tree):
-    """Cheap per-change values: overall strength (Power) and the camera colour."""
-    env = tree.nodes.get(OCT_PREFIX + "Env")
-    if env is not None and "Power" in env.inputs:
-        if abs(env.inputs["Power"].default_value - scene.hdrio_strength) > 1e-7:
-            env.inputs["Power"].default_value = scene.hdrio_strength
-    col = tree.nodes.get(OCT_PREFIX + "CamColor")
-    if col is not None:
-        want = tuple(scene.hdrio_cam_color)[:3]
-        try:
-            if tuple(col.a_value)[:3] != want:
-                col.a_value = want
-        except Exception:
-            pass
-    img = tree.nodes.get(OCT_PREFIX + "Map")
-    if img is not None and img.image != map_image():
-        img.image = map_image()
+        if pin.shape == 'CIRCLE':
+            n = nodes.get(p + "xs")
+            if n:
+                n.inputs[1].default_value = pin.aspect
+            mr = nodes.get(p + "mr")
+            if mr:
+                r = pin.radius
+                _set_falloff_range(mr, math.radians(min(180.0, r * outer_s)),
+                                   math.radians(r * inner_s), 1e-4, pin.falloff_curve)
+        else:
+            hw = pin.radius * pin.aspect
+            hh = pin.radius
+            lim = MAX_RECT_ANGLE
+            mr = nodes.get(p + "mrw")
+            if mr:
+                _set_falloff_range(mr, math.radians(min(lim, hw * outer_s)),
+                                   math.radians(min(lim, hw * inner_s)), 1e-4, pin.falloff_curve)
+            mr = nodes.get(p + "mrh")
+            if mr:
+                _set_falloff_range(mr, math.radians(min(lim, hh * outer_s)),
+                                   math.radians(min(lim, hh * inner_s)), 1e-4, pin.falloff_curve)
 
 
 def sync_world_nodes(scene, force=False):
+    """Bring the World node tree in step with the add-on's data. Rebuilds the node network only
+    when its structure changes (signature of background mode, camera mode, light shapes, fills,
+    textures, uids), then always pushes the current values. Re-entrant calls are ignored."""
     global _SYNCING
     request_preview()
     if _SYNCING or scene is None:
         return
+    world = scene.world
+    if world is None:
+        return
     _SYNCING = True
     try:
-        if scene.hdrio_use_env:   # files from v7 and older: the old "Base Image" checkbox
-            scene.hdrio_use_env = False
-            scene.hdrio_bg_mode = 'IMAGE'
-        for pin in scene.hdrio_pins:
+        if not world.use_nodes:
+            world.use_nodes = True
+        tree = world.node_tree
+        if scene.hdri_use_env:   # files from v7 and older: the old "Base Image" checkbox
+            scene.hdri_use_env = False
+            scene.hdri_bg_mode = 'IMAGE'
+        for pin in scene.hdri_pins:
             if not pin.uid:
                 pin.uid = new_uid()
-        world = scene.world
-        if world is not None:
-            if not world.use_nodes:
-                world.use_nodes = True
-            _sync_ramps(scene)
-            if octane_available():
-                tree = world.node_tree
-                if (force or tree.get("hdrio_oct_sig") != scene.hdrio_cam_mode
-                        or tree.nodes.get(OCT_PREFIX + "Env") is None):
-                    build_octane_world(scene)
-                update_octane_values(scene, tree)
+        sig = (f"{scene.hdri_bg_mode}|{scene.hdri_cam_mode}|"
+               + ",".join(p.shape + ("T" if p.image else "") + (p.gradient_type if p.fill == 'GRADIENT' else "") + ("S" if p.fill == 'SCRIM' else "")
+                          + ":" + p.uid for p in scene.hdri_pins))
+        if force or tree.get("hdri_sig") != sig or tree.nodes.get("HDRI_BG") is None:
+            _rebuild(scene, tree)
+            tree["hdri_sig"] = sig
+        _update_values(scene, tree)
     finally:
         _SYNCING = False
-    request_map(force)
-
-
-# ---- live map --------------------------------------------------------------------
-MAP_SETTLE = 0.4      # seconds without changes before the final-resolution map is made
-MAP_BUDGET = 0.03     # seconds of final-map work per timer tick (keeps Blender responsive)
-MAP_SCENE_FIELDS = ("hdrio_bg_mode", "hdrio_base_color", "hdrio_base_strength", "hdrio_lights_strength",
-                    "hdrio_blur", "hdrio_rotation")
-_MAP = {"timer": False, "dirty": False, "changed": 0.0, "key": None, "final": False, "job": None,
-        "status": "", "size": (0, 0)}
-
-
-def _map_key(scene):
-    """Everything the map depends on (not the overall strength / camera colour: those are node values)."""
-    import json
-    d = {k: _plain(getattr(scene, k)) for k in MAP_SCENE_FIELDS}
-    d["img"] = scene.hdrio_image.name if (scene.hdrio_image and scene.hdrio_bg_mode == 'IMAGE') else ""
-    d["pins"] = [dict({k: _plain(getattr(p, k)) for k in PIN_FIELDS}, img=p.image.name if p.image else "")
-                 for p in scene.hdrio_pins]
-    d["ramps"] = {n["hdrio_key"]: ramp_snapshot(n) for n in (scene.world.node_tree.nodes if scene.world
-                                                              and scene.world.node_tree else [])
-                  if n.bl_idname == 'ShaderNodeValToRGB' and n.get("hdrio_key")}
-    d["res"] = scene.hdrio_map_res
-    return json.dumps(d, sort_keys=True)
-
-
-def blur_map(np, col, degrees):
-    """Gaussian-like blur of an equirect map (3 box passes); horizontal width grows 1/cos(latitude)."""
-    if degrees <= 1e-4:
-        return col
-    H, W = col.shape[0], col.shape[1]
-    sigma_v = degrees / 180.0 * H * 0.6
-    lat = ((np.arange(H) + 0.5) / H - 0.5) * math.pi
-    out = col.astype(np.float32, copy=True)
-
-    def box_radius(sigma):
-        return max(0, int(round((math.sqrt(12.0 * sigma * sigma / 3.0 + 1.0) - 1.0) * 0.5)))
-
-    rv = box_radius(sigma_v)
-    if rv > 0:   # vertical, clamped at the poles
-        for _ in range(3):
-            pad = np.pad(out, ((rv + 1, rv), (0, 0), (0, 0)), mode='edge')
-            cs = np.cumsum(pad, axis=0)
-            out = (cs[2 * rv + 1:] - cs[:-(2 * rv + 1)]) / (2 * rv + 1)
-    for y in range(H):   # horizontal, wrapping around the seam
-        rh = min(W // 2 - 1, box_radius(sigma_v / max(math.cos(lat[y]), 1e-3)))
-        if rh <= 0:
-            continue
-        row = out[y]
-        for _ in range(3):
-            pad = np.concatenate((row[-(rh + 1):], row, row[:rh]), axis=0)
-            cs = np.cumsum(pad, axis=0)
-            row = (cs[2 * rh + 1:] - cs[:-(2 * rh + 1)]) / (2 * rh + 1)
-        out[y] = row
-    return out
-
-
-def render_map(scene, W, src=None):
-    """The world map Octane uses: linear RGB, world rotation and blur included, overall strength not."""
-    import numpy as np
-    H = W // 2
-    if src is None:
-        src = eval_sources(np, scene, preview=False)
-    col = evaluate_hdri(np, scene, W, H, 0, H, src, rot=world_rotation(scene), apply_strength=False)
-    return blur_map(np, col, scene.hdrio_blur)
-
-
-def write_map(scene, col):
-    """Put the map into the image and tell Octane to re-upload it."""
-    import numpy as np
-    H, W = col.shape[0], col.shape[1]
-    img = map_image()
-    if tuple(img.size) != (W, H):
-        img.scale(W, H)
-    out = np.ones((H, W, 4), dtype=np.float32)
-    out[..., :3] = col
-    img.pixels.foreach_set(out.ravel())
-    img.update()
-    _MAP["size"] = (W, H)
-    world = scene.world
-    if world is not None and world.node_tree is not None:
-        node = world.node_tree.nodes.get(OCT_PREFIX + "Map")
-        if node is not None:
-            try:
-                node.need_reload = True   # hint; Octane re-reads pixel buffers on every world sync anyway
-            except Exception:
-                pass
-        world.update_tag()
-    _redraw_all_node_editors()
-
-
-def map_final_sync(scene):
-    """Final-resolution map right now (renders: F12 / animation frames)."""
-    if scene is None or scene.world is None or not octane_available():
-        return
-    key = _map_key(scene)
-    if key == _MAP["key"] and _MAP["final"]:
-        return
-    write_map(scene, render_map(scene, int(scene.hdrio_map_res)))
-    _MAP.update(key=key, final=True, job=None, dirty=False, status="Octane map up to date")
-
-
-def request_map(force=False):
-    if force:
-        _MAP["key"] = None
-    _MAP["dirty"] = True
-    _MAP["changed"] = time.monotonic()
-    if not _MAP["timer"]:
-        _MAP["timer"] = True
-        try:
-            bpy.app.timers.register(_map_timer, first_interval=0.02)
-        except Exception:
-            _MAP["timer"] = False
-
-
-def _map_timer():
-    import numpy as np
-    scene = bpy.context.scene
-    if scene is None or scene.world is None or not octane_available():
-        _MAP["timer"] = False
-        return None
-    final_w = int(scene.hdrio_map_res)
-    try:
-        if _MAP["dirty"]:
-            _MAP["dirty"] = False
-            key = _map_key(scene)
-            if key != _MAP["key"]:
-                _MAP.update(key=key, job=None)
-                live_w = min(int(scene.hdrio_map_live_res), final_w)
-                write_map(scene, render_map(scene, live_w))
-                _MAP["final"] = live_w >= final_w
-                _MAP["status"] = ("Octane map up to date" if _MAP["final"]
-                                  else f"Live map {live_w} x {live_w // 2}, refining...")
-                request_preview()   # gradients edited in the ramp widget change the preview too
-            return 0.05
-        if not _MAP["final"]:
-            if time.monotonic() - _MAP["changed"] < MAP_SETTLE:
-                return 0.05
-            job = _MAP["job"]
-            if job is None:
-                H = final_w // 2
-                job = {"W": final_w, "H": H, "row": 0, "src": eval_sources(np, scene, preview=False),
-                       "buf": np.empty((H, final_w, 3), dtype=np.float32), "rows": max(1, 2 ** 18 // final_w)}
-                _MAP["job"] = job
-            t0 = time.monotonic()
-            rot = world_rotation(scene)
-            while job["row"] < job["H"] and time.monotonic() - t0 < MAP_BUDGET:
-                r0 = job["row"]
-                r1 = min(job["H"], r0 + job["rows"])
-                job["buf"][r0:r1] = evaluate_hdri(np, scene, job["W"], job["H"], r0, r1, job["src"],
-                                                  rot=rot, apply_strength=False)
-                job["row"] = r1
-            _MAP["status"] = f"Refining Octane map... {100 * job['row'] // job['H']}%"
-            _redraw_all_node_editors()
-            if job["row"] >= job["H"]:
-                write_map(scene, blur_map(np, job["buf"], scene.hdrio_blur))
-                _MAP.update(final=True, job=None, status="Octane map up to date")
-            return 0.0
-    except Exception as ex:
-        _MAP.update(job=None, final=True, status=f"Map error: {str(ex)[:60]}")
-        print("HDRI Editor (Octane): map update failed:", ex)
-    _MAP["timer"] = False
-    return None
 
 
 # =============================================================================
@@ -645,15 +874,15 @@ def eval_sources(np, scene, preview, size=(PREVIEW_W, PREVIEW_H)):
     """Everything the evaluator reads from images / ramps, gathered once per render.
     preview = fast low-res copies (base image pre-sampled at `size`), else full-res bilinear."""
     src = {"base": None, "bg_lut": None, "tex": {}, "lut": {}, "bilinear": not preview}
-    if scene.hdrio_bg_mode == 'IMAGE' and scene.hdrio_image:
+    if scene.hdri_bg_mode == 'IMAGE' and scene.hdri_image:
         try:
-            src["base"] = (_base_image_array(np, scene.hdrio_image, size[1], size[0]) if preview
-                           else image_array(np, scene.hdrio_image))
+            src["base"] = (_base_image_array(np, scene.hdri_image, size[1], size[0]) if preview
+                           else image_array(np, scene.hdri_image))
         except Exception:
             src["base"] = None
-    elif scene.hdrio_bg_mode == 'GRADIENT':
+    elif scene.hdri_bg_mode == 'GRADIENT':
         src["bg_lut"] = _ramp_lut(np, find_ramp(scene, "bg"))
-    for i, pin in enumerate(scene.hdrio_pins):
+    for i, pin in enumerate(scene.hdri_pins):
         if pin.image:
             try:
                 src["tex"][i] = _texture_array(np, pin.image) if preview else image_array(np, pin.image)
@@ -668,7 +897,7 @@ def world_rotation(scene):
     """Rows of the matrix that turns a map direction into the lookup direction (inverse world rotation,
     like the Mapping node in Texture mode), or None when there is no rotation."""
     from mathutils import Euler
-    z = scene.hdrio_rotation[2]   # only the spin around the vertical axis is used (no X / Y tilt)
+    z = scene.hdri_rotation[2]   # only the spin around the vertical axis is used (no X / Y tilt)
     if abs(z) < 1e-9:
         return None
     m = Euler((0.0, 0.0, z), 'XYZ').to_matrix().transposed()
@@ -704,10 +933,10 @@ def evaluate_hdri(np, scene, W, H, row0, row1, src, rot=None, apply_strength=Tru
             base = _lut(np, src["bg_lut"], V)[..., :3]
     else:
         base = np.empty((rows, W, 3), dtype=np.float32)
-        base[:] = tuple(scene.hdrio_base_color)[:3]
-    col = base * scene.hdrio_base_strength
+        base[:] = tuple(scene.hdri_base_color)[:3]
+    col = base * scene.hdri_base_strength
 
-    pins = scene.hdrio_pins
+    pins = scene.hdri_pins
     for i in reversed(range(len(pins))):   # last in list = bottom, first = top
         pin = pins[i]
         if pin.mute:
@@ -763,7 +992,7 @@ def evaluate_hdri(np, scene, W, H, row0, row1, src, rot=None, apply_strength=Tru
                 outer, inner = scrim_range(pin)
                 hot = _soft_np(np, d, outer, inner, pin.falloff_curve)
                 mask = mask * (pin.scrim_base + (1.0 - pin.scrim_base) * hot)
-        k = pin.intensity * scene.hdrio_lights_strength
+        k = pin.intensity * scene.hdri_lights_strength
         b = eff * k
         m = mask[..., None]
         mode = pin.blend_mode
@@ -781,7 +1010,7 @@ def evaluate_hdri(np, scene, W, H, row0, row1, src, rot=None, apply_strength=Tru
         else:
             col = col + b * m
 
-    return np.maximum(col * (scene.hdrio_strength if apply_strength else 1.0), 0.0)
+    return np.maximum(col * (scene.hdri_strength if apply_strength else 1.0), 0.0)
 
 
 def render_preview(scene):
@@ -789,7 +1018,7 @@ def render_preview(scene):
     import numpy as np
     W, H = PREVIEW_W, PREVIEW_H
     col = evaluate_hdri(np, scene, W, H, 0, H, eval_sources(np, scene, preview=True),
-                        rot=world_rotation(scene) if scene.hdrio_show_rotation else None)
+                        rot=world_rotation(scene) if scene.hdri_show_rotation else None)
     disp = (1.0 - np.exp(-col)) ** (1.0 / 2.2)   # simple tone map + gamma for display
     full = np.ones((H, W, 4), dtype=np.float32)
     full[..., :3] = np.clip(disp, 0.0, 1.0)
@@ -798,6 +1027,8 @@ def render_preview(scene):
 
 
 def _apply_preview(left, right, full):
+    """Store a new preview map: the full array feeds the GPU overlay; the two icons get the
+    magenta placeholder (or the real halves when the overlay is unavailable)."""
     import numpy as np
     size = (PREVIEW_W // 2, PREVIEW_H)
     _PREVIEW["full"] = full
@@ -899,6 +1130,7 @@ def _fit_icon_scale(region, button_w, button_h):
 
 
 def _gpu_texture(arr):
+    """Upload an (H, W, 4) float array as a GPU texture (half float when possible)."""
     flat = arr.ravel()
     try:
         buf = gpu.types.Buffer('FLOAT', flat.size, flat)
@@ -912,6 +1144,7 @@ def _gpu_texture(arr):
 
 
 def _preview_gpu_texture():
+    """GPU texture of the latest preview map, re-uploaded only after it changed."""
     full = _PREVIEW["full"]
     if full is None:
         return None
@@ -945,12 +1178,15 @@ def _find_preview_slot(region, key):
 
 
 def _draw_sidebar_preview():
+    """Sidebar draw handler: paint the preview map over its two placeholder icons in one piece.
+    The slot is found by reading key-coloured pixels back (cached between redraws, re-checked
+    every SLOT_RECHECK seconds or when the layout may have moved)."""
     if _PREVIEW["overlay_failed"] or len(_PREVIEW["items"]) != 2:
         return
     ctx = bpy.context
     space, region = ctx.space_data, ctx.region
     if (region is None or getattr(space, "tree_type", "") != 'ShaderNodeTree'
-            or ctx.scene is None or not ctx.scene.hdrio_show_preview):
+            or ctx.scene is None or not ctx.scene.hdri_show_preview):
         return
     key = region.as_pointer()
     if not _PREVIEW["panel_drawn"].pop(key, False):
@@ -997,6 +1233,7 @@ def _draw_sidebar_preview():
 
 
 def _redraw_all_node_editors():
+    """Tag every Node Editor area of every window for redraw."""
     try:
         for win in bpy.context.window_manager.windows:
             for area in win.screen.areas:
@@ -1007,6 +1244,7 @@ def _redraw_all_node_editors():
 
 
 def _preview_timer():
+    """Timer callback: render the sidebar preview once for all requests made since the last run."""
     _PREVIEW["timer"] = False
     if not _PREVIEW["dirty"]:
         return None
@@ -1015,8 +1253,8 @@ def _preview_timer():
     scene = bpy.context.scene
     if scene is None:
         return None
-    if (len(_PREVIEW["items"]) == 2 and scene.hdrio_show_preview
-            and (scene.hdrio_preview_live or forced)):
+    if (len(_PREVIEW["items"]) == 2 and scene.hdri_show_preview
+            and (scene.hdri_preview_live or forced)):
         try:
             _apply_preview(*render_preview(scene))
             _PREVIEW["error"] = ""
@@ -1040,12 +1278,13 @@ def request_preview(force=False):
 
 
 # ---- animation helpers ------------------------------------------------------
+_LEGACY_ACTIONS = "fcurves" in bpy.types.Action.bl_rna.properties   # False on Blender 5 (layered actions)
+
+
 def _fcurve_collections(action):
     """FCurve collections of an action (works with legacy and layered/slotted actions)."""
-    try:
+    if _LEGACY_ACTIONS:
         return [action.fcurves]
-    except Exception:
-        pass
     cols = []
     try:
         for layer in action.layers:
@@ -1058,7 +1297,8 @@ def _fcurve_collections(action):
 
 
 def _pin_index(data_path):
-    prefix = "hdrio_pins["
+    """Light index from an F-curve path such as 'hdri_pins[3].radius' (None for other paths)."""
+    prefix = "hdri_pins["
     if not data_path.startswith(prefix):
         return None
     try:
@@ -1095,7 +1335,7 @@ def _remove_pin_anim(scene, idx):
                 n = _pin_index(fc.data_path)
                 if n is not None and n > idx:
                     dp = fc.data_path
-                    fc.data_path = f"hdrio_pins[{n - 1}]" + dp[dp.index("]") + 1:]
+                    fc.data_path = f"hdri_pins[{n - 1}]" + dp[dp.index("]") + 1:]
     except Exception:
         pass
 
@@ -1119,29 +1359,30 @@ def _remap_pin_anim(scene, src, dst):
                 n = _pin_index(fc.data_path)
                 if n is not None and new_index(n) != n:
                     dp = fc.data_path
-                    fc.data_path = f"hdrio_pins[{new_index(n)}]" + dp[dp.index("]") + 1:]
+                    fc.data_path = f"hdri_pins[{new_index(n)}]" + dp[dp.index("]") + 1:]
     except Exception:
         pass
 
 
 def move_pin_to(scene, src, dst):
     """Reorder lights (index 0 = front). Returns True if something moved."""
-    n = len(scene.hdrio_pins)
+    n = len(scene.hdri_pins)
     if not (0 <= src < n and 0 <= dst < n):
         return False
     if src != dst:
         _remap_pin_anim(scene, src, dst)
-        scene.hdrio_pins.move(src, dst)
-    scene.hdrio_active_pin_index = dst
+        scene.hdri_pins.move(src, dst)
+    scene.hdri_active_pin_index = dst
     sync_world_nodes(scene)
     return src != dst
 
 
 def remove_pin(scene, idx):
-    if 0 <= idx < len(scene.hdrio_pins):
+    """Delete a light, its keyframes (later lights' keyframes are re-indexed), and update the World."""
+    if 0 <= idx < len(scene.hdri_pins):
         _remove_pin_anim(scene, idx)
-        scene.hdrio_pins.remove(idx)
-        scene.hdrio_active_pin_index = max(0, idx - 1)
+        scene.hdri_pins.remove(idx)
+        scene.hdri_active_pin_index = max(0, idx - 1)
         sync_world_nodes(scene)
 
 
@@ -1149,7 +1390,7 @@ ANIM_PROPS = ("u", "v", "radius", "aspect", "rotation", "falloff", "intensity", 
               "scrim_x", "scrim_y", "scrim_size", "scrim_softness", "scrim_base")
 
 
-KEY_BASE = "hdrio_key_base"   # per light: {prop: [frame, value, ...]} = values when last keyed / recorded
+KEY_BASE = "hdri_key_base"   # per light: {prop: [frame, value, ...]} = values when last keyed / recorded
 
 
 def _prop_values(pin, prop):
@@ -1206,12 +1447,13 @@ def _autokey(scene, pin, props):
     """Keyframe edits made in the 2D editor when Blender's auto-key (record) button is on."""
     try:
         if scene.tool_settings.use_keyframe_insert_auto:
-            key_light(scene, pin, props, only_changed=scene.hdrio_key_only_changed, key_new=True)
+            key_light(scene, pin, props, only_changed=scene.hdri_key_only_changed, key_new=True)
     except Exception:
         pass
 
 
 def _redraw_editors():
+    """Redraw the Node Editors while the 2D editor is open (used after frame changes)."""
     if not _STATE["running"]:
         return
     try:
@@ -1227,7 +1469,7 @@ def scene_for_frame(scene, frame):
     """Index of the HDRI scene whose marker is the last one at or before `frame` (before the first
     marker: the first marker's scene), or None when no HDRI scene is linked to an existing marker."""
     best = first = None
-    for i, item in enumerate(scene.hdrio_presets):
+    for i, item in enumerate(scene.hdri_presets):
         mk = scene.timeline_markers.get(item.marker) if item.marker else None
         if mk is None:
             continue
@@ -1248,21 +1490,23 @@ def _follow_markers(scene, rendering=False):
     """Switch to the HDRI scene of the current timeline marker (hard cut). While you work, a scene that
     is not linked to a marker yet stays put (so you can move the playhead to place its marker);
     renders always follow the markers."""
-    if scene is None or not scene.hdrio_use_markers:
+    if scene is None or not scene.hdri_use_markers:
         return
-    cur = scene.hdrio_scene_current
-    if not rendering and 0 <= cur < len(scene.hdrio_presets):
-        own = scene.hdrio_presets[cur].marker
+    cur = scene.hdri_scene_current
+    if not rendering and 0 <= cur < len(scene.hdri_presets):
+        own = scene.hdri_presets[cur].marker
         if not own or scene.timeline_markers.get(own) is None:
             return
     idx = scene_for_frame(scene, scene.frame_current)
-    if idx is not None and idx != scene.hdrio_scene_current:
+    if idx is not None and idx != scene.hdri_scene_current:
         switch_to_scene(scene, idx)
 
 
 # Animation does not call property update callbacks, so push values into the nodes on every frame change
 @persistent
 def _on_frame_change(scene, depsgraph=None):
+    """frame_change_post handler: follow timeline markers, then push animated values into the
+    World (animation does not call property update callbacks)."""
     _follow_markers(scene)
     sync_world_nodes(scene)
     _redraw_editors()
@@ -1270,31 +1514,29 @@ def _on_frame_change(scene, depsgraph=None):
 
 @persistent
 def _on_render_pre(scene, depsgraph=None):
+    """render_pre handler: renders always follow the markers and use up-to-date World values."""
     _follow_markers(scene, rendering=True)
     sync_world_nodes(scene)
-    try:
-        map_final_sync(scene)   # never render with a live / outdated map
-    except Exception as ex:
-        print("HDRI Editor (Octane): map for render failed:", ex)
 
 
 @persistent
 def _on_load_post(*args):
+    """load_post handler: close a 2D editor left from the previous file and resync every scene."""
     if _STATE["handle"] is not None:
         try:
             bpy.types.SpaceNodeEditor.draw_handler_remove(_STATE["handle"], 'WINDOW')
         except Exception:
             pass
     _STATE.update(running=False, handle=None, area=None, hover=None)
-    _MAP.update(key=None, final=False, job=None)   # the map image is not saved: rebuild it
     for sc in bpy.data.scenes:
-        if sc.world and len(sc.hdrio_pins):
+        if sc.world and len(sc.hdri_pins):
             sync_world_nodes(sc)
     request_preview(force=True)
 
 
 @persistent
 def _on_save_pre(*args):
+    """save_pre handler: store each scene's live setup into its current HDRI scene before saving."""
     for sc in bpy.data.scenes:   # the live setup is part of its HDRI scene in the saved file
         try:
             store_current_scene(sc)
@@ -1304,17 +1546,18 @@ def _on_save_pre(*args):
 
 @persistent
 def _on_depsgraph_update(scene, depsgraph=None):
-    # gradients are edited directly on the world ColorRamp nodes: the map timer compares the setup
-    # with the last map it made, so its own map uploads (which also tag the world) cost nothing
+    """depsgraph_update_post handler: gradients are edited directly on the World's ColorRamp nodes,
+    so World / node-tree edits refresh the preview."""
     if depsgraph is None:
         return
     for upd in depsgraph.updates:
         if isinstance(upd.id, (bpy.types.World, bpy.types.ShaderNodeTree)):
-            request_map()
+            request_preview()
             return
 
 
 def on_update(self, context):
+    """Update callback shared by the add-on's properties: resync the World of the current scene."""
     sync_world_nodes(bpy.context.scene)
 
 
@@ -1337,7 +1580,7 @@ def _set_el(self, value):
     self.v = max(0.0, min(1.0, value / 180.0 + 0.5))
 
 
-class HDRIOPinItem(bpy.types.PropertyGroup):
+class HDRIPinItem(bpy.types.PropertyGroup):
     name: StringProperty(name="Name", default="Light", update=on_update)
     shape: EnumProperty(
         name="Shape",
@@ -1431,9 +1674,9 @@ def new_uid():
 # =============================================================================
 #  HDRI SCENES (complete light setups stored inside the .blend, KeyShot style)
 # =============================================================================
-# The live setup (scene.hdrio_pins + background settings) always belongs to the "current" HDRI scene.
+# The live setup (scene.hdri_pins + background settings) always belongs to the "current" HDRI scene.
 # Clicking another scene in the list stores the live setup into the current one and loads the other.
-class HDRIOPresetItem(bpy.types.PropertyGroup):
+class HDRIPresetItem(bpy.types.PropertyGroup):
     name: StringProperty(name="Name", default="Scene")
     data: StringProperty(name="Data", description="JSON snapshot of the setup", options={'HIDDEN'})
     marker: StringProperty(
@@ -1444,23 +1687,25 @@ class HDRIOPresetItem(bpy.types.PropertyGroup):
 PIN_FIELDS = ("name", "shape", "blend_mode", "mute", "u", "v", "radius", "aspect", "rotation",
               "falloff", "falloff_mode", "falloff_curve", "intensity", "color", "fill", "gradient_type", "uid",
               "scrim_x", "scrim_y", "scrim_size", "scrim_softness", "scrim_base")
-SCENE_FIELDS = ("hdrio_bg_mode", "hdrio_base_color", "hdrio_base_strength", "hdrio_lights_strength",
-                "hdrio_strength", "hdrio_blur", "hdrio_rotation", "hdrio_cam_mode", "hdrio_cam_color")
-SCENE_DEFAULTS = {"hdrio_bg_mode": 'COLOR', "hdrio_base_color": [0.01, 0.01, 0.01, 1.0], "hdrio_base_strength": 1.0,
-                  "hdrio_lights_strength": 1.0, "hdrio_strength": 1.0, "hdrio_blur": 0.0,
-                  "hdrio_rotation": [0.0, 0.0, 0.0], "hdrio_cam_mode": 'VISIBLE', "hdrio_cam_color": [0.0, 0.0, 0.0, 1.0]}
+SCENE_FIELDS = ("hdri_bg_mode", "hdri_base_color", "hdri_base_strength", "hdri_lights_strength",
+                "hdri_strength", "hdri_blur", "hdri_rotation", "hdri_cam_mode", "hdri_cam_color")
+SCENE_DEFAULTS = {"hdri_bg_mode": 'COLOR', "hdri_base_color": [0.01, 0.01, 0.01, 1.0], "hdri_base_strength": 1.0,
+                  "hdri_lights_strength": 1.0, "hdri_strength": 1.0, "hdri_blur": 0.0,
+                  "hdri_rotation": [0.0, 0.0, 0.0], "hdri_cam_mode": 'VISIBLE', "hdri_cam_color": [0.0, 0.0, 0.0, 1.0]}
 SETUP_FORMAT = "hdri_editor_pro_setup"
 
 _SCENE_GUARD = False   # True while the add-on itself changes the list selection (no switching)
 
 
 def _plain(value):
+    """A property value as JSON-friendly data (vectors and colours become lists of floats)."""
     if isinstance(value, (str, bool, int, float)):
         return value
     return [float(x) for x in value]
 
 
 def _image_ref(img):
+    """Image as {name, path} for setups; the image gets a fake user so the .blend keeps it."""
     if img is None:
         return None
     img.use_fake_user = True   # keep images that only a stored scene uses when the file is saved
@@ -1468,6 +1713,7 @@ def _image_ref(img):
 
 
 def _image_from_ref(ref):
+    """Image of an {name, path} reference: by name, else loaded from the path, else None."""
     if not ref:
         return None
     img = bpy.data.images.get(ref.get("name", ""))
@@ -1502,6 +1748,7 @@ def _capture_anim(scene):
 
 
 def _find_fcurve(scene, data_path, index):
+    """The scene action's F-curve for data_path / index, or None."""
     ad = scene.animation_data
     if not ad or not ad.action:
         return None
@@ -1512,7 +1759,7 @@ def _find_fcurve(scene, data_path, index):
     return None
 
 
-PREFIX = "hdrio_"   # scene property prefix (stored without it in setups, so both add-on versions read them)
+PREFIX = "hdri_"   # scene property prefix (stored without it in setups, so both add-on versions read them)
 SCENE_ANIM_FIELDS = ("base_color", "base_strength", "lights_strength", "strength", "blur", "rotation", "cam_color")
 
 
@@ -1566,6 +1813,7 @@ def _restore_keys(scene, owner, prop, idx, vec, keys, path):
 
 
 def _restore_scene_anim(scene, entries):
+    """Recreate the keyframes of the setup's world settings (rotation, strengths, ...)."""
     for ent in entries:
         name, idx = ent.get("prop"), int(ent.get("index", 0))
         if name not in SCENE_ANIM_FIELDS:
@@ -1591,9 +1839,9 @@ def _eval_anim(scene):
                     owner, prop = scene, path
                 else:
                     i = _pin_index(path)
-                    if i is None or i >= len(scene.hdrio_pins) or "]." not in path:
+                    if i is None or i >= len(scene.hdri_pins) or "]." not in path:
                         continue
-                    owner, prop = scene.hdrio_pins[i], path[path.index("].") + 2:]
+                    owner, prop = scene.hdri_pins[i], path[path.index("].") + 2:]
                     if prop not in ANIM_PROPS:
                         continue
                 value = fc.evaluate(frame)
@@ -1607,28 +1855,20 @@ def _eval_anim(scene):
 
 
 def _restore_anim(scene, i, entries):
-    pin = scene.hdrio_pins[i]
+    """Recreate the keyframes of light i from setup data."""
+    pin = scene.hdri_pins[i]
     for ent in entries:
         prop, idx = ent.get("prop"), int(ent.get("index", 0))
         if prop not in ANIM_PROPS:
             continue
-        _restore_keys(scene, pin, prop, idx, prop == "color", ent.get("keys", []), f"hdrio_pins[{i}].{prop}")
-
-
-def _canon(key):
-    """Scene field name as stored in setups: same as the Cycles add-on, so setups work in both."""
-    return "hdri_" + key[len("hdrio_"):] if key.startswith("hdrio_") else key
-
-
-def _decanon(key):
-    return "hdrio_" + key[len("hdri_"):] if key.startswith("hdri_") else key
+        _restore_keys(scene, pin, prop, idx, prop == "color", ent.get("keys", []), f"hdri_pins[{i}].{prop}")
 
 
 def preset_capture(scene):
     """The whole live setup as a JSON-friendly dict (background, lights, gradients, keyframes)."""
     anim = _capture_anim(scene)
     sd = {k: _plain(getattr(scene, k)) for k in SCENE_FIELDS}
-    sd["hdrio_image"] = _image_ref(scene.hdrio_image)
+    sd["hdri_image"] = _image_ref(scene.hdri_image)
     scene_anim = _capture_scene_anim(scene)
     if scene_anim:
         sd["anim"] = scene_anim
@@ -1636,7 +1876,7 @@ def preset_capture(scene):
     if bg:
         sd["bg_ramp"] = ramp_snapshot(bg)
     pins = []
-    for i, pin in enumerate(scene.hdrio_pins):
+    for i, pin in enumerate(scene.hdri_pins):
         if not pin.uid:
             pin.uid = new_uid()
         pd = {k: _plain(getattr(pin, k)) for k in PIN_FIELDS}
@@ -1647,17 +1887,16 @@ def preset_capture(scene):
         if i in anim:
             pd["anim"] = anim[i]
         pins.append(pd)
-    return {"scene": {_canon(k): v for k, v in sd.items()}, "pins": pins,
-            "active": scene.hdrio_active_pin_index}
+    return {"scene": sd, "pins": pins, "active": scene.hdri_active_pin_index}
 
 
 def preset_apply(scene, data):
     """Replace the live setup with a stored one (one node rebuild at the end, not one per property)."""
     global _SYNCING
     clear_all_pin_anim(scene)
-    sd = {_decanon(k): v for k, v in data.get("scene", {}).items()}
-    if "hdrio_bg_mode" not in sd and "hdrio_use_env" in sd:   # stored by v8.0
-        sd["hdrio_bg_mode"] = 'IMAGE' if sd["hdrio_use_env"] else 'COLOR'
+    sd = dict(data.get("scene", {}))
+    if "hdri_bg_mode" not in sd and "hdri_use_env" in sd:   # stored by v8.0
+        sd["hdri_bg_mode"] = 'IMAGE' if sd["hdri_use_env"] else 'COLOR'
     has_anim = False
     _SYNCING = True
     try:
@@ -1667,13 +1906,13 @@ def preset_apply(scene, data):
                     setattr(scene, k, sd[k])
                 except (TypeError, ValueError):
                     pass
-        scene.hdrio_image = _image_from_ref(sd.get("hdrio_image"))
+        scene.hdri_image = _image_from_ref(sd.get("hdri_image"))
         if sd.get("bg_ramp"):
             _PENDING_RAMPS["bg"] = sd["bg_ramp"]
-        scene.hdrio_pins.clear()
+        scene.hdri_pins.clear()
         uids = set()
         for pd in data.get("pins", []):
-            pin = scene.hdrio_pins.add()
+            pin = scene.hdri_pins.add()
             for k in PIN_FIELDS:
                 if k in pd:
                     try:
@@ -1695,7 +1934,7 @@ def preset_apply(scene, data):
             _restore_scene_anim(scene, sd["anim"])
         if has_anim:
             _eval_anim(scene)   # animated values of the current frame
-        scene.hdrio_active_pin_index = max(0, min(len(scene.hdrio_pins) - 1, int(data.get("active", 0))))
+        scene.hdri_active_pin_index = max(0, min(len(scene.hdri_pins) - 1, int(data.get("active", 0))))
     finally:
         _SYNCING = False
     sync_world_nodes(scene, force=True)
@@ -1704,17 +1943,6 @@ def preset_apply(scene, data):
 
 def empty_setup():
     return {"scene": dict(SCENE_DEFAULTS), "pins": [], "active": 0}
-
-
-def has_pin_anim(scene):
-    try:
-        ad = scene.animation_data
-        if not ad or not ad.action:
-            return False
-        return any(_pin_index(fc.data_path) is not None
-                   for col in _fcurve_collections(ad.action) for fc in col)
-    except Exception:
-        return False
 
 
 def clear_all_pin_anim(scene):
@@ -1732,6 +1960,7 @@ def clear_all_pin_anim(scene):
 
 
 def scene_data(item):
+    """Setup data of an HDRI scene item (empty setup when blank, None when the JSON is corrupt)."""
     import json
     try:
         return json.loads(item.data) if item.data else empty_setup()
@@ -1742,9 +1971,9 @@ def scene_data(item):
 def store_current_scene(scene):
     """Write the live setup into the current HDRI scene."""
     import json
-    cur = scene.hdrio_scene_current
-    if 0 <= cur < len(scene.hdrio_presets):
-        scene.hdrio_presets[cur].data = json.dumps(preset_capture(scene))
+    cur = scene.hdri_scene_current
+    if 0 <= cur < len(scene.hdri_presets):
+        scene.hdri_presets[cur].data = json.dumps(preset_capture(scene))
 
 
 def select_scene_item(scene, idx):
@@ -1752,45 +1981,47 @@ def select_scene_item(scene, idx):
     global _SCENE_GUARD
     _SCENE_GUARD = True
     try:
-        scene.hdrio_active_preset_index = idx
+        scene.hdri_active_preset_index = idx
     finally:
         _SCENE_GUARD = False
 
 
 def add_scene_item(scene, name, data):
+    """Append an HDRI scene with a unique name and the given setup data; returns its index."""
     import json
-    item = scene.hdrio_presets.add()
-    names = {s.name for s in scene.hdrio_presets if s != item}
+    item = scene.hdri_presets.add()
+    names = {s.name for s in scene.hdri_presets if s != item}
     base, k = name or "Scene", 2
     item.name = base
     while item.name in names:
         item.name = f"{base} {k}"
         k += 1
     item.data = json.dumps(data)
-    return len(scene.hdrio_presets) - 1
+    return len(scene.hdri_presets) - 1
 
 
 def switch_to_scene(scene, idx):
     """Store the live setup in the current HDRI scene, then load scene idx."""
-    if not (0 <= idx < len(scene.hdrio_presets)) or idx == scene.hdrio_scene_current:
+    if not (0 <= idx < len(scene.hdri_presets)) or idx == scene.hdri_scene_current:
         return False
-    data = scene_data(scene.hdrio_presets[idx])
+    data = scene_data(scene.hdri_presets[idx])
     if data is None:
         return False
-    if 0 <= scene.hdrio_scene_current < len(scene.hdrio_presets):
+    if 0 <= scene.hdri_scene_current < len(scene.hdri_presets):
         store_current_scene(scene)
-    elif len(scene.hdrio_pins):
+    elif len(scene.hdri_pins):
         # live setup that belongs to no scene yet: keep it instead of throwing it away
         add_scene_item(scene, "Unsaved Setup", preset_capture(scene))
     preset_apply(scene, data)
-    scene.hdrio_scene_current = idx
+    scene.hdri_scene_current = idx
     select_scene_item(scene, idx)
     return True
 
 
 def _on_scene_select(self, context):
+    """Update callback of the scene list selection: clicking a scene switches to it."""
     if not _SCENE_GUARD:
-        switch_to_scene(self, self.hdrio_active_preset_index)
+        switch_to_scene(self, self.hdri_active_preset_index)
 
 
 def _absolute_image_paths(data):
@@ -1803,15 +2034,17 @@ def _absolute_image_paths(data):
 
 
 def canvas_rect(scene):
-    w = float(scene.hdrio_canvas_w)
-    return float(scene.hdrio_canvas_x), float(scene.hdrio_canvas_y), w, w * 0.5
+    """(x, y, width, height) of the 2D editor's map in region pixels (always 2:1)."""
+    w = float(scene.hdri_canvas_w)
+    return float(scene.hdri_canvas_x), float(scene.hdri_canvas_y), w, w * 0.5
 
 
 def fit_canvas(scene, region):
+    """Size and centre the 2D editor's map to fit the region with a margin."""
     w = max(100.0, min(float(region.width - 40), float(region.height - 40) * 2.0))
-    scene.hdrio_canvas_w = w
-    scene.hdrio_canvas_x = (region.width - w) * 0.5
-    scene.hdrio_canvas_y = (region.height - w * 0.5) * 0.5
+    scene.hdri_canvas_w = w
+    scene.hdri_canvas_x = (region.width - w) * 0.5
+    scene.hdri_canvas_y = (region.height - w * 0.5) * 0.5
 
 
 # =============================================================================
@@ -1922,6 +2155,7 @@ def pole_inside(pin, radius_deg, c, e, n):
 
 
 def clip_poly(poly, x0, y0, x1, y1):
+    """Clip a polygon to the rectangle x0..x1, y0..y1 (Sutherland-Hodgman, one edge at a time)."""
     for axis, bound, keep_greater in ((0, x0, True), (0, x1, False), (1, y0, True), (1, y1, False)):
         if not poly:
             return []
@@ -1941,6 +2175,7 @@ def clip_poly(poly, x0, y0, x1, y1):
 
 
 def clip_seg(p, q, x0, y0, x1, y1):
+    """Clip a segment to the rectangle (Liang-Barsky); None when it lies outside."""
     dx, dy = q[0] - p[0], q[1] - p[1]
     t0, t1 = 0.0, 1.0
     for pp, qq in ((-dx, p[0] - x0), (dx, x1 - p[0]), (-dy, p[1] - y0), (dy, y1 - p[1])):
@@ -2044,6 +2279,7 @@ def pin_shapes(pin, cx, cy, cw, ch, radius_deg=None):
 
 
 def _circle_strips(pin, lat0, r, geom):
+    """Triangles and outline of a round light, drawn as vertical strips (exact on the sphere)."""
     tris, lines = [], []
     cx, cy, cw, ch = geom
     x0, y0, x1, y1 = cx, cy, cx + cw, cy + ch
@@ -2173,6 +2409,8 @@ def scrim_handle_px(pin, cx, cy, cw, ch):
 
 
 def _draw_callback():
+    """2D editor draw handler: map background (image / gradient, shifted by the spin), grid,
+    light shapes with falloff, handles, the scrim hotspot handle, border and key hints."""
     ctx = bpy.context
     area = ctx.area
     if area is None or area.as_pointer() != _STATE["area"]:
@@ -2187,9 +2425,9 @@ def _draw_callback():
     _draw_prim(shader, 'TRIS',
                [(cx, cy), (cx + cw, cy), (cx + cw, cy + ch), (cx, cy), (cx + cw, cy + ch), (cx, cy + ch)],
                (0.04, 0.04, 0.05, 1.0))
-    if scene.hdrio_bg_mode == 'IMAGE' and scene.hdrio_image:
-        _draw_image(scene.hdrio_image, cx, cy, cw, ch, spin)
-    elif scene.hdrio_bg_mode == 'GRADIENT':
+    if scene.hdri_bg_mode == 'IMAGE' and scene.hdri_image:
+        _draw_image(scene.hdri_image, cx, cy, cw, ch, spin)
+    elif scene.hdri_bg_mode == 'GRADIENT':
         ramp = find_ramp(scene, "bg")
         if ramp:
             n = 48
@@ -2211,8 +2449,8 @@ def _draw_callback():
     _draw_prim(shader, 'LINES', grid, (1, 1, 1, 0.08))
     _draw_prim(shader, 'LINES', [(cx, cy + ch * 0.5), (cx + cw, cy + ch * 0.5)], (1, 1, 1, 0.22))
 
-    pins = scene.hdrio_pins
-    active = scene.hdrio_active_pin_index
+    pins = scene.hdri_pins
+    active = scene.hdri_active_pin_index
     hover = _STATE.get("hover")
     order = list(reversed(range(len(pins))))   # first in list = on top, so it is drawn last
 
@@ -2280,7 +2518,7 @@ def _draw_callback():
     _text(14, 86, "Scrim: drag the orange dot to move the hotspot   Shift+Wheel on it: hotspot size")
     _text(14, 104, "Z: spin the whole HDRI (move the mouse, click to confirm, right-click to cancel)")
     if _STATE.get("spinning"):
-        _text(cx + 10, cy + ch - 22, f"HDRI rotation: {math.degrees(scene.hdrio_rotation[2]):.1f}\u00b0", 14,
+        _text(cx + 10, cy + ch - 22, f"HDRI rotation: {math.degrees(scene.hdri_rotation[2]):.1f}\u00b0", 14,
               (1.0, 0.8, 0.3, 1.0))
     gpu.state.blend_set('NONE')
 
@@ -2295,6 +2533,7 @@ TOOL_KEYS = {'SCALE': 'radius', 'INTENSITY': 'intensity', 'FALLOFF': 'falloff', 
 
 
 def _window_region(area):
+    """The WINDOW region of an area (where the 2D editor draws), or None."""
     for r in area.regions:
         if r.type == 'WINDOW':
             return r
@@ -2302,6 +2541,7 @@ def _window_region(area):
 
 
 def _in_window_region(area, region, mx_abs, my_abs):
+    """True when the mouse is over the window region and not over the sidebar, header or toolbar."""
     if not (region.x <= mx_abs < region.x + region.width and region.y <= my_abs < region.y + region.height):
         return False
     for r in area.regions:  # ignore sidebar / header / toolbar overlapping the window region
@@ -2311,24 +2551,24 @@ def _in_window_region(area, region, mx_abs, my_abs):
     return True
 
 
-class HDRIO_OT_color_picker(bpy.types.Operator):
-    bl_idname = "hdrio.color_picker"
+class HDRI_OT_color_picker(bpy.types.Operator):
+    bl_idname = "hdri.color_picker"
     bl_label = "Pick Light Color"
 
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self, width=250)
 
     def draw(self, context):
-        idx = context.scene.hdrio_active_pin_index
-        if 0 <= idx < len(context.scene.hdrio_pins):
-            self.layout.prop(context.scene.hdrio_pins[idx], "color", text="")
+        idx = context.scene.hdri_active_pin_index
+        if 0 <= idx < len(context.scene.hdri_pins):
+            self.layout.prop(context.scene.hdri_pins[idx], "color", text="")
 
     def execute(self, context):
         return {'FINISHED'}
 
 
-class HDRIO_OT_modal_editor(bpy.types.Operator):
-    bl_idname = "node.hdrio_modal_editor"
+class HDRI_OT_modal_editor(bpy.types.Operator):
+    bl_idname = "node.hdri_modal_editor"
     bl_label = "HDRI Editor"
 
     def invoke(self, context, event):
@@ -2357,9 +2597,9 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
         if region:
             cx, cy, cw, ch = canvas_rect(scene)
             off_screen = (cx + cw < 40 or cx > region.width - 40 or cy + ch < 40 or cy > region.height - 40)
-            if not scene.hdrio_canvas_init or off_screen:   # first time only: otherwise keep position + size
+            if not scene.hdri_canvas_init or off_screen:   # first time only: otherwise keep position + size
                 fit_canvas(scene, region)
-                scene.hdrio_canvas_init = True
+                scene.hdri_canvas_init = True
         sync_world_nodes(scene)
 
         _STATE.update(running=True, area=context.area.as_pointer(), hover=None)
@@ -2385,17 +2625,17 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
     def _hit(self, scene, mx, my):
         cx, cy, cw, ch = canvas_rect(scene)
         spin = view_spin(scene)
-        for i, pin in enumerate(scene.hdrio_pins):   # generous grab radius; topmost light wins
+        for i, pin in enumerate(scene.hdri_pins):   # generous grab radius; topmost light wins
             u = _ViewPin(pin, spin).u
             if math.hypot(cx + u * cw - mx, cy + pin.v * ch - my) <= 18.0:
                 return i
         return None
 
     def _scrim_hit(self, scene, mx, my):
-        idx = scene.hdrio_active_pin_index
-        if not (0 <= idx < len(scene.hdrio_pins)) or scene.hdrio_pins[idx].fill != 'SCRIM':
+        idx = scene.hdri_active_pin_index
+        if not (0 <= idx < len(scene.hdri_pins)) or scene.hdri_pins[idx].fill != 'SCRIM':
             return False
-        hx, hy = scrim_handle_px(_ViewPin(scene.hdrio_pins[idx], view_spin(scene)), *canvas_rect(scene))
+        hx, hy = scrim_handle_px(_ViewPin(scene.hdri_pins[idx], view_spin(scene)), *canvas_rect(scene))
         return math.hypot(hx - mx, hy - my) <= 10.0
 
     def _start_tool(self, state, pin, mx, my, cx, cy, cw, ch):
@@ -2418,8 +2658,8 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
 
         area.tag_redraw()
         scene = context.scene
-        pins = scene.hdrio_pins
-        idx = scene.hdrio_active_pin_index
+        pins = scene.hdri_pins
+        idx = scene.hdri_active_pin_index
         has_pin = 0 <= idx < len(pins)
         cx, cy, cw, ch = canvas_rect(scene)
         spin = view_spin(scene)
@@ -2435,8 +2675,8 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
         # ---- panning the map -------------------------------------------------
         if self.panning:
             if etype == 'MOUSEMOVE':
-                scene.hdrio_canvas_x = self.pan_start[2] + (mx - self.pan_start[0])
-                scene.hdrio_canvas_y = self.pan_start[3] + (my - self.pan_start[1])
+                scene.hdri_canvas_x = self.pan_start[2] + (mx - self.pan_start[0])
+                scene.hdri_canvas_y = self.pan_start[3] + (my - self.pan_start[1])
             elif etype == 'MIDDLEMOUSE' and event.value == 'RELEASE':
                 self.panning = False
             return {'RUNNING_MODAL'}
@@ -2445,17 +2685,17 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
         if self.state == 'SPIN':
             if etype == 'MOUSEMOVE':
                 # dragging right moves everything right
-                scene.hdrio_rotation = (0.0, 0.0, self.start_val - (mx - self.start_x) / cw * TAU)
+                scene.hdri_rotation = (0.0, 0.0, self.start_val - (mx - self.start_x) / cw * TAU)
             elif etype in {'LEFTMOUSE', 'RET', 'NUMPAD_ENTER'} and pressed:
                 try:
                     if scene.tool_settings.use_keyframe_insert_auto:
-                        scene.keyframe_insert(data_path="hdrio_rotation", index=2)
+                        scene.keyframe_insert(data_path="hdri_rotation", index=2)
                 except Exception:
                     pass
                 self.state = 'DRAG'
                 _STATE["spinning"] = False
             elif etype in {'RIGHTMOUSE', 'ESC'} and pressed:
-                scene.hdrio_rotation = (0.0, 0.0, self.start_val)
+                scene.hdri_rotation = (0.0, 0.0, self.start_val)
                 self.state = 'DRAG'
                 _STATE["spinning"] = False
             return {'RUNNING_MODAL'}
@@ -2540,7 +2780,7 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
                 return {'RUNNING_MODAL'}
             hit = self._hit(scene, mx, my)
             if hit is not None:
-                scene.hdrio_active_pin_index = hit
+                scene.hdri_active_pin_index = hit
                 self.dragging = hit
                 return {'RUNNING_MODAL'}
             if on_canvas and event.ctrl:
@@ -2578,9 +2818,9 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
             else:  # zoom the map around the cursor
                 new_w = max(100.0, min(8000.0, cw * f))
                 k = new_w / cw
-                scene.hdrio_canvas_x = mx - (mx - cx) * k
-                scene.hdrio_canvas_y = my - (my - cy) * k
-                scene.hdrio_canvas_w = new_w
+                scene.hdri_canvas_x = mx - (mx - cx) * k
+                scene.hdri_canvas_y = my - (my - cy) * k
+                scene.hdri_canvas_w = new_w
             return {'RUNNING_MODAL'}
 
         # ---- hotkeys ---------------------------------------------------------
@@ -2591,11 +2831,11 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
             if etype == 'Z':
                 self.state = 'SPIN'
                 self.start_x = mx
-                self.start_val = scene.hdrio_rotation[2]
+                self.start_val = scene.hdri_rotation[2]
                 _STATE["spinning"] = True
                 return {'RUNNING_MODAL'}
             if etype == 'I':   # add a textured light where the mouse is
-                bpy.ops.hdrio.add_image_light(
+                bpy.ops.hdri.add_image_light(
                     'INVOKE_DEFAULT',
                     u=_unspin(max(0.0, min(1.0, (mx - cx) / cw)), spin) if on_canvas else 0.5,
                     v=max(0.0, min(1.0, (my - cy) / ch)) if on_canvas else 0.6)
@@ -2607,7 +2847,7 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
                     self._start_tool(tool, pin, mx, my, cx, cy, cw, ch)
                     return {'RUNNING_MODAL'}
                 if etype == 'C':
-                    bpy.ops.hdrio.color_picker('INVOKE_DEFAULT')
+                    bpy.ops.hdri.color_picker('INVOKE_DEFAULT')
                     return {'RUNNING_MODAL'}
                 if etype == 'T':
                     pin.shape = 'RECT' if pin.shape == 'CIRCLE' else 'CIRCLE'
@@ -2631,7 +2871,7 @@ class HDRIO_OT_modal_editor(bpy.types.Operator):
 # =============================================================================
 #  UI
 # =============================================================================
-class HDRIO_UL_pin_list(bpy.types.UIList):
+class HDRI_UL_pin_list(bpy.types.UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
         row = layout.row(align=True)
         row.active = not item.mute
@@ -2644,29 +2884,29 @@ class HDRIO_UL_pin_list(bpy.types.UIList):
         row.prop(item, "mute", text="", emboss=False, icon='HIDE_ON' if item.mute else 'HIDE_OFF')
 
 
-class HDRIO_OT_add_pin(bpy.types.Operator):
-    bl_idname = "hdrio.add_pin"
+class HDRI_OT_add_pin(bpy.types.Operator):
+    bl_idname = "hdri.add_pin"
     bl_label = "Add Light"
 
     def execute(self, context):
         scene = context.scene
-        pin = scene.hdrio_pins.add()
-        pin.name = f"Light {len(scene.hdrio_pins)}"
-        move_pin_to(scene, len(scene.hdrio_pins) - 1, 0)   # new lights start in front
+        pin = scene.hdri_pins.add()
+        pin.name = f"Light {len(scene.hdri_pins)}"
+        move_pin_to(scene, len(scene.hdri_pins) - 1, 0)   # new lights start in front
         return {'FINISHED'}
 
 
-class HDRIO_OT_remove_pin(bpy.types.Operator):
-    bl_idname = "hdrio.remove_pin"
+class HDRI_OT_remove_pin(bpy.types.Operator):
+    bl_idname = "hdri.remove_pin"
     bl_label = "Remove Light"
 
     def execute(self, context):
-        remove_pin(context.scene, context.scene.hdrio_active_pin_index)
+        remove_pin(context.scene, context.scene.hdri_active_pin_index)
         return {'FINISHED'}
 
 
-class HDRIO_OT_move_pin(bpy.types.Operator):
-    bl_idname = "hdrio.move_pin"
+class HDRI_OT_move_pin(bpy.types.Operator):
+    bl_idname = "hdri.move_pin"
     bl_label = "Move Light"
     bl_description = "Change the stacking order of the active light (top of the list = in front)"
 
@@ -2682,141 +2922,24 @@ class HDRIO_OT_move_pin(bpy.types.Operator):
 
     def execute(self, context):
         scene = context.scene
-        idx = scene.hdrio_active_pin_index
-        last = len(scene.hdrio_pins) - 1
+        idx = scene.hdri_active_pin_index
+        last = len(scene.hdri_pins) - 1
         dst = {'UP': idx - 1, 'DOWN': idx + 1, 'TOP': 0, 'BOTTOM': last}[self.direction]
         move_pin_to(scene, idx, max(0, min(last, dst)))
         return {'FINISHED'}
 
 
-class HDRIO_OT_rebuild(bpy.types.Operator):
-    bl_idname = "hdrio.rebuild"
-    bl_label = "Rebuild Octane World"
-    bl_description = "Recreate the add-on's Octane world nodes and the map"
+class HDRI_OT_rebuild(bpy.types.Operator):
+    bl_idname = "hdri.rebuild"
+    bl_label = "Rebuild World Nodes"
 
     def execute(self, context):
-        if not octane_available():
-            self.report({'ERROR'}, "The Octane add-on is not enabled")
-            return {'CANCELLED'}
         sync_world_nodes(context.scene, force=True)
         return {'FINISHED'}
 
 
-class HDRIO_OT_refresh_map(bpy.types.Operator):
-    bl_idname = "hdrio.refresh_map"
-    bl_label = "Refresh Octane Map"
-    bl_description = "Render the HDRI map again at full resolution and send it to Octane"
-
-    def execute(self, context):
-        if not octane_available():
-            self.report({'ERROR'}, "The Octane add-on is not enabled")
-            return {'CANCELLED'}
-        _MAP.update(final=False, job=None)
-        map_final_sync(context.scene)
-        return {'FINISHED'}
-
-
-_CYCLES_PROPS = ("pins", "presets", "active_pin_index", "image", "use_env", "bg_mode", "base_color",
-                 "base_strength", "lights_strength", "strength", "blur", "rotation", "cam_mode", "cam_color")
-
-
-class _CyclesData:
-    """Makes the Cycles HDRI Editor's saved data readable as scene.hdri_* .
-    Blender keeps an add-on's data in the .blend even when that add-on is off, but only shows it through
-    registered properties: if the Cycles version is not enabled, identical definitions (copied from this
-    add-on's own) are registered for the duration of the import, then removed again (data untouched)."""
-
-    def __enter__(self):
-        self.added = []
-        S = bpy.types.Scene
-        if "hdri_pins" in S.bl_rna.properties:
-            return self   # the Cycles add-on is enabled
-        for k in _CYCLES_PROPS:
-            src = getattr(S, "hdrio_" + k, None)
-            if src is None or not hasattr(src, "function"):
-                continue
-            kw = {key: val for key, val in src.keywords.items() if key not in ("update", "get", "set")}
-            setattr(S, "hdri_" + k, src.function(**kw))
-            self.added.append("hdri_" + k)
-        return self
-
-    def __exit__(self, *exc):
-        for k in self.added:
-            try:
-                delattr(bpy.types.Scene, k)
-            except Exception:
-                pass
-        return False
-
-
-def _ref(img):
-    return {"name": img.name, "path": img.filepath} if img is not None else None
-
-
-def cycles_live_setup(scene):
-    """The live setup of the Cycles HDRI Editor in this scene, as setup data (call inside _CyclesData)."""
-    pins_src = getattr(scene, "hdri_pins", None)
-    if pins_src is None:
-        return None
-    ramps = {}
-    if scene.world and scene.world.node_tree:
-        for n in scene.world.node_tree.nodes:
-            if n.bl_idname == 'ShaderNodeValToRGB' and n.get("hdri_key"):
-                ramps[n["hdri_key"]] = ramp_snapshot(n)
-    pins = []
-    for item in pins_src:
-        pd = {k: _plain(getattr(item, k)) for k in PIN_FIELDS if hasattr(item, k)}
-        pd["image"] = _ref(getattr(item, "image", None))
-        if pd.get("uid") in ramps:
-            pd["ramp"] = ramps[pd["uid"]]
-        pins.append(pd)
-    sd = {}
-    for k in SCENE_FIELDS:
-        ck = _canon(k)
-        if hasattr(scene, ck):
-            sd[ck] = _plain(getattr(scene, ck))
-    if getattr(scene, "hdri_use_env", False):
-        sd["hdri_bg_mode"] = 'IMAGE'
-    sd["hdri_image"] = _ref(getattr(scene, "hdri_image", None))
-    if "bg" in ramps:
-        sd["bg_ramp"] = ramps["bg"]
-    return {"scene": sd, "pins": pins, "active": int(getattr(scene, "hdri_active_pin_index", 0))}
-
-
-class HDRIO_OT_import_cycles(bpy.types.Operator):
-    bl_idname = "hdrio.import_cycles"
-    bl_label = "Import from Cycles HDRI Editor"
-    bl_description = ("Bring the setup (and the stored HDRI scenes) made with the Cycles / EEVEE version of "
-                      "the HDRI Editor in this file into the Octane version (the Cycles version may be off)")
-    bl_options = {'REGISTER', 'UNDO'}
-
-    def execute(self, context):
-        import json
-        scene = context.scene
-        found = []
-        with _CyclesData():
-            live = cycles_live_setup(scene)
-            if live is not None and live["pins"]:
-                found.append(("Cycles setup", live))
-            for item in getattr(scene, "hdri_presets", None) or []:
-                try:
-                    found.append(("Cycles: " + item.name, json.loads(item.data) if item.data else empty_setup()))
-                except ValueError:
-                    continue
-        if not found:
-            self.report({'WARNING'}, "No Cycles HDRI Editor setup found in this scene")
-            return {'CANCELLED'}
-        first = None
-        for name, data in found:
-            idx = add_scene_item(scene, name, data)
-            first = idx if first is None else first
-        switch_to_scene(scene, first)
-        self.report({'INFO'}, f"Imported {len(found)} Cycles HDRI Editor setup(s) as HDRI scenes")
-        return {'FINISHED'}
-
-
-class HDRIO_OT_refresh_preview(bpy.types.Operator):
-    bl_idname = "hdrio.refresh_preview"
+class HDRI_OT_refresh_preview(bpy.types.Operator):
+    bl_idname = "hdri.refresh_preview"
     bl_label = "Refresh Preview"
     bl_description = "Update the preview once (useful when Live is off)"
 
@@ -2825,8 +2948,8 @@ class HDRIO_OT_refresh_preview(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class HDRIO_OT_add_image_light(bpy.types.Operator):
-    bl_idname = "hdrio.add_image_light"
+class HDRI_OT_add_image_light(bpy.types.Operator):
+    bl_idname = "hdri.add_image_light"
     bl_label = "Add Light from Image"
     bl_description = "Pick one or more image files; each becomes a textured light"
     bl_options = {'REGISTER', 'UNDO'}
@@ -2856,7 +2979,7 @@ class HDRIO_OT_add_image_light(bpy.types.Operator):
             except RuntimeError:
                 self.report({'WARNING'}, f"Could not load {os.path.basename(path)}")
                 continue
-            pin = scene.hdrio_pins.add()
+            pin = scene.hdri_pins.add()
             pin.name = os.path.splitext(os.path.basename(path))[0]
             w, h = img.size[0], img.size[1]
             pin.aspect = max(0.1, min(10.0, w / h)) if w and h else 1.0
@@ -2864,7 +2987,7 @@ class HDRIO_OT_add_image_light(bpy.types.Operator):
             pin.shape = 'RECT'
             pin.u = min(1.0, self.u + 0.12 * k)
             pin.v = self.v
-            move_pin_to(scene, len(scene.hdrio_pins) - 1, 0)
+            move_pin_to(scene, len(scene.hdri_pins) - 1, 0)
             added += 1
         sync_world_nodes(scene)
         if added:
@@ -2872,8 +2995,8 @@ class HDRIO_OT_add_image_light(bpy.types.Operator):
         return {'FINISHED'} if added else {'CANCELLED'}
 
 
-class HDRIO_OT_key_pin(bpy.types.Operator):
-    bl_idname = "hdrio.key_pin"
+class HDRI_OT_key_pin(bpy.types.Operator):
+    bl_idname = "hdri.key_pin"
     bl_label = "Keyframe Light"
     bl_description = ("Insert keyframes for the light at the current frame. With 'Only Changed', only the "
                       "properties you changed are keyed")
@@ -2881,12 +3004,12 @@ class HDRIO_OT_key_pin(bpy.types.Operator):
 
     def execute(self, context):
         scene = context.scene
-        idx = scene.hdrio_active_pin_index
-        if not (0 <= idx < len(scene.hdrio_pins)):
+        idx = scene.hdri_active_pin_index
+        if not (0 <= idx < len(scene.hdri_pins)):
             return {'CANCELLED'}
-        pin = scene.hdrio_pins[idx]
+        pin = scene.hdri_pins[idx]
         first = pin.get(KEY_BASE) is None
-        n = key_light(scene, pin, only_changed=scene.hdrio_key_only_changed)
+        n = key_light(scene, pin, only_changed=scene.hdri_key_only_changed)
         if n:
             self.report({'INFO'}, f"Inserted {n} keyframe(s) on '{pin.name}'")
         elif first:
@@ -2897,17 +3020,17 @@ class HDRIO_OT_key_pin(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class HDRIO_OT_unkey_pin(bpy.types.Operator):
-    bl_idname = "hdrio.unkey_pin"
+class HDRI_OT_unkey_pin(bpy.types.Operator):
+    bl_idname = "hdri.unkey_pin"
     bl_label = "Delete Keyframes at Frame"
     bl_description = "Delete this light's keyframes at the current frame only"
 
     def execute(self, context):
         scene = context.scene
-        idx = scene.hdrio_active_pin_index
-        if not (0 <= idx < len(scene.hdrio_pins)):
+        idx = scene.hdri_active_pin_index
+        if not (0 <= idx < len(scene.hdri_pins)):
             return {'CANCELLED'}
-        pin = scene.hdrio_pins[idx]
+        pin = scene.hdri_pins[idx]
         for prop in ANIM_PROPS:
             try:
                 pin.keyframe_delete(data_path=prop)
@@ -2916,32 +3039,32 @@ class HDRIO_OT_unkey_pin(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class HDRIO_OT_clear_pin_keys(bpy.types.Operator):
-    bl_idname = "hdrio.clear_pin_keys"
+class HDRI_OT_clear_pin_keys(bpy.types.Operator):
+    bl_idname = "hdri.clear_pin_keys"
     bl_label = "Clear All Keyframes"
     bl_description = "Remove every keyframe of the active light (all frames, all properties)"
 
     def execute(self, context):
         scene = context.scene
-        idx = scene.hdrio_active_pin_index
-        if not (0 <= idx < len(scene.hdrio_pins)):
+        idx = scene.hdri_active_pin_index
+        if not (0 <= idx < len(scene.hdri_pins)):
             return {'CANCELLED'}
         n = clear_pin_keys(scene, idx)
-        pin = scene.hdrio_pins[idx]
+        pin = scene.hdri_pins[idx]
         if pin.get(KEY_BASE) is not None:
             del pin[KEY_BASE]   # start over: the next Key Light records fresh starting values
         sync_world_nodes(scene)
-        self.report({'INFO'}, f"Removed {n} animation curve(s) from '{scene.hdrio_pins[idx].name}'")
+        self.report({'INFO'}, f"Removed {n} animation curve(s) from '{scene.hdri_pins[idx].name}'")
         return {'FINISHED'}
 
 
-class HDRIO_UL_preset_list(bpy.types.UIList):
+class HDRI_UL_preset_list(bpy.types.UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        current = index == data.hdrio_scene_current
+        current = index == data.hdri_scene_current
         row = layout.row(align=True)
         row.prop(item, "name", text="", emboss=False, icon='WORLD' if current else 'SCENE_DATA')
         if current:
-            n = len(data.hdrio_pins)
+            n = len(data.hdri_pins)
         else:
             d = scene_data(item)
             n = len(d.get("pins", [])) if d else 0
@@ -2956,8 +3079,8 @@ class HDRIO_UL_preset_list(bpy.types.UIList):
         sub.label(text=f"{n} light{'s' if n != 1 else ''}")
 
 
-class HDRIO_OT_scene_add(bpy.types.Operator):
-    bl_idname = "hdrio.scene_add"
+class HDRI_OT_scene_add(bpy.types.Operator):
+    bl_idname = "hdri.scene_add"
     bl_label = "New HDRI Scene"
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -2972,63 +3095,63 @@ class HDRIO_OT_scene_add(bpy.types.Operator):
         scene = context.scene
         store_current_scene(scene)
         if self.empty:
-            idx = add_scene_item(scene, f"Scene {len(scene.hdrio_presets) + 1}", empty_setup())
+            idx = add_scene_item(scene, f"Scene {len(scene.hdri_presets) + 1}", empty_setup())
             preset_apply(scene, empty_setup())
         else:
-            idx = add_scene_item(scene, f"Scene {len(scene.hdrio_presets) + 1}", preset_capture(scene))
-        scene.hdrio_scene_current = idx
+            idx = add_scene_item(scene, f"Scene {len(scene.hdri_presets) + 1}", preset_capture(scene))
+        scene.hdri_scene_current = idx
         select_scene_item(scene, idx)
         return {'FINISHED'}
 
 
-class HDRIO_OT_scene_remove(bpy.types.Operator):
-    bl_idname = "hdrio.scene_remove"
+class HDRI_OT_scene_remove(bpy.types.Operator):
+    bl_idname = "hdri.scene_remove"
     bl_label = "Delete HDRI Scene"
     bl_description = "Delete the selected HDRI scene"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        return 0 <= context.scene.hdrio_active_preset_index < len(context.scene.hdrio_presets)
+        return 0 <= context.scene.hdri_active_preset_index < len(context.scene.hdri_presets)
 
     def execute(self, context):
         scene = context.scene
-        idx = scene.hdrio_active_preset_index
-        cur = scene.hdrio_scene_current
-        scene.hdrio_presets.remove(idx)
+        idx = scene.hdri_active_preset_index
+        cur = scene.hdri_scene_current
+        scene.hdri_presets.remove(idx)
         nxt = max(0, idx - 1)
         if idx == cur:
-            scene.hdrio_scene_current = -1
-            if len(scene.hdrio_presets):
-                preset_apply(scene, scene_data(scene.hdrio_presets[nxt]) or empty_setup())
-                scene.hdrio_scene_current = nxt
+            scene.hdri_scene_current = -1
+            if len(scene.hdri_presets):
+                preset_apply(scene, scene_data(scene.hdri_presets[nxt]) or empty_setup())
+                scene.hdri_scene_current = nxt
         elif idx < cur:
-            scene.hdrio_scene_current = cur - 1
-        select_scene_item(scene, nxt if len(scene.hdrio_presets) else 0)
+            scene.hdri_scene_current = cur - 1
+        select_scene_item(scene, nxt if len(scene.hdri_presets) else 0)
         return {'FINISHED'}
 
 
-class HDRIO_OT_scene_duplicate(bpy.types.Operator):
-    bl_idname = "hdrio.scene_duplicate"
+class HDRI_OT_scene_duplicate(bpy.types.Operator):
+    bl_idname = "hdri.scene_duplicate"
     bl_label = "Duplicate HDRI Scene"
     bl_description = "Copy the selected HDRI scene and switch to the copy"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        return 0 <= context.scene.hdrio_active_preset_index < len(context.scene.hdrio_presets)
+        return 0 <= context.scene.hdri_active_preset_index < len(context.scene.hdri_presets)
 
     def execute(self, context):
         scene = context.scene
         store_current_scene(scene)
-        src = scene.hdrio_presets[scene.hdrio_active_preset_index]
+        src = scene.hdri_presets[scene.hdri_active_preset_index]
         idx = add_scene_item(scene, src.name + " copy", scene_data(src) or empty_setup())
         switch_to_scene(scene, idx)
         return {'FINISHED'}
 
 
-class HDRIO_OT_scene_marker(bpy.types.Operator):
-    bl_idname = "hdrio.scene_marker"
+class HDRI_OT_scene_marker(bpy.types.Operator):
+    bl_idname = "hdri.scene_marker"
     bl_label = "Add Marker for HDRI Scene"
     bl_description = ("Add a timeline marker at the current frame and link the selected HDRI scene to it: "
                       "from that frame on, playback and renders switch to this scene")
@@ -3036,11 +3159,11 @@ class HDRIO_OT_scene_marker(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return 0 <= context.scene.hdrio_active_preset_index < len(context.scene.hdrio_presets)
+        return 0 <= context.scene.hdri_active_preset_index < len(context.scene.hdri_presets)
 
     def execute(self, context):
         scene = context.scene
-        item = scene.hdrio_presets[scene.hdrio_active_preset_index]
+        item = scene.hdri_presets[scene.hdri_active_preset_index]
         names = {m.name for m in scene.timeline_markers}
         name, k = item.name, 2
         while name in names:
@@ -3048,35 +3171,35 @@ class HDRIO_OT_scene_marker(bpy.types.Operator):
             k += 1
         mk = scene.timeline_markers.new(name, frame=scene.frame_current)
         item.marker = mk.name
-        scene.hdrio_use_markers = True
+        scene.hdri_use_markers = True
         self.report({'INFO'}, f"'{item.name}' starts at frame {mk.frame} (marker '{mk.name}')")
         return {'FINISHED'}
 
 
-class HDRIO_OT_scene_revert(bpy.types.Operator):
-    bl_idname = "hdrio.scene_revert"
+class HDRI_OT_scene_revert(bpy.types.Operator):
+    bl_idname = "hdri.scene_revert"
     bl_label = "Revert HDRI Scene"
     bl_description = "Throw away the changes made since this HDRI scene was last stored (switch or file save)"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        return 0 <= context.scene.hdrio_scene_current < len(context.scene.hdrio_presets)
+        return 0 <= context.scene.hdri_scene_current < len(context.scene.hdri_presets)
 
     def invoke(self, context, event):
         return context.window_manager.invoke_confirm(self, event)
 
     def execute(self, context):
         scene = context.scene
-        data = scene_data(scene.hdrio_presets[scene.hdrio_scene_current])
+        data = scene_data(scene.hdri_presets[scene.hdri_scene_current])
         if data is None:
             return {'CANCELLED'}
         preset_apply(scene, data)
         return {'FINISHED'}
 
 
-class HDRIO_OT_export_json(bpy.types.Operator):
-    bl_idname = "hdrio.export_json"
+class HDRI_OT_export_json(bpy.types.Operator):
+    bl_idname = "hdri.export_json"
     bl_label = "Export Light Setup"
     bl_description = "Save the light setup as a .json file you can import in any other project"
 
@@ -3089,8 +3212,8 @@ class HDRIO_OT_export_json(bpy.types.Operator):
 
     def invoke(self, context, event):
         scene = context.scene
-        cur = scene.hdrio_scene_current
-        name = scene.hdrio_presets[cur].name if 0 <= cur < len(scene.hdrio_presets) else "hdrio_setup"
+        cur = scene.hdri_scene_current
+        name = scene.hdri_presets[cur].name if 0 <= cur < len(scene.hdri_presets) else "hdri_setup"
         self.filepath = bpy.path.clean_name(name) + ".json"
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
@@ -3100,20 +3223,20 @@ class HDRIO_OT_export_json(bpy.types.Operator):
         scene = context.scene
         path = bpy.path.ensure_ext(bpy.path.abspath(self.filepath), ".json")
         store_current_scene(scene)
-        cur = scene.hdrio_scene_current
+        cur = scene.hdri_scene_current
         active = 0   # the scene you are working on: the import opens this one
-        if self.which == 'ALL' and len(scene.hdrio_presets):
+        if self.which == 'ALL' and len(scene.hdri_presets):
             scenes = [{"name": s.name, "marker": s.marker, "data": scene_data(s) or empty_setup()}
-                      for s in scene.hdrio_presets]
+                      for s in scene.hdri_presets]
             active = cur if 0 <= cur < len(scenes) else 0
         else:
-            name = scene.hdrio_presets[cur].name if 0 <= cur < len(scene.hdrio_presets) else "Setup"
+            name = scene.hdri_presets[cur].name if 0 <= cur < len(scene.hdri_presets) else "Setup"
             scenes = [{"name": name, "data": preset_capture(scene)}]
         for s in scenes:
             _absolute_image_paths(s["data"])
         try:
             with open(path, "w", encoding="utf-8") as f:
-                json.dump({"format": SETUP_FORMAT, "version": list(bl_info["version"]), "active": active,
+                json.dump({"format": SETUP_FORMAT, "version": addon_version(), "active": active,
                            "scenes": scenes}, f, indent=1)
         except OSError as ex:
             self.report({'ERROR'}, f"Could not write {path}: {ex}")
@@ -3122,8 +3245,8 @@ class HDRIO_OT_export_json(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class HDRIO_OT_import_json(bpy.types.Operator):
-    bl_idname = "hdrio.import_json"
+class HDRI_OT_import_json(bpy.types.Operator):
+    bl_idname = "hdri.import_json"
     bl_label = "Import Light Setup"
     bl_description = "Add the HDRI scenes of an exported .json file to this file"
     bl_options = {'REGISTER', 'UNDO'}
@@ -3157,7 +3280,7 @@ class HDRIO_OT_import_json(bpy.types.Operator):
         first = None
         for s in scenes:
             idx = add_scene_item(scene, s.get("name", "Imported"), s.get("data", empty_setup()))
-            scene.hdrio_presets[idx].marker = s.get("marker", "") or ""
+            scene.hdri_presets[idx].marker = s.get("marker", "") or ""
             first = idx if first is None else first
         if first is None:
             return {'CANCELLED'}
@@ -3180,10 +3303,11 @@ BAKE_SIZES = [('1024', "1K  (1024 x 512)", ""), ('2048', "2K  (2048 x 1024)", ""
               ('4096', "4K  (4096 x 2048)", ""), ('8192', "8K  (8192 x 4096)", "")]
 
 
-class HDRIO_OT_bake(bpy.types.Operator):
-    bl_idname = "hdrio.bake"
+class HDRI_OT_bake(bpy.types.Operator):
+    bl_idname = "hdri.bake"
     bl_label = "Bake HDRI"
-    bl_description = "Bake the current setup into an equirectangular .exr / .hdr image you can use anywhere"
+    bl_description = ("Bake the current setup into an equirectangular .exr / .hdr image you can use anywhere. "
+                      "World rotation and blur are not baked (set them where you use the image)")
 
     filepath: StringProperty(subtype='FILE_PATH')
     filter_glob: StringProperty(default="*.exr;*.hdr", options={'HIDDEN'})
@@ -3192,18 +3316,15 @@ class HDRIO_OT_bake(bpy.types.Operator):
                               items=[('OPEN_EXR', "OpenEXR (.exr)", "32-bit float, best quality"),
                                      ('HDR', "Radiance (.hdr)", "Widely supported HDR format")],
                               default='OPEN_EXR')
-    include_world: BoolProperty(
-        name="Include Rotation & Blur", default=True,
-        description="Bake the world rotation and blur into the image (exactly what Octane renders)")
     use_as_background: BoolProperty(
         name="Use as Background", default=False,
         description="After baking, switch this setup to Image background with the baked map "
                     "(the lights stay, so turn them off if you want to avoid doubling them)")
 
     def invoke(self, context, event):
-        cur = context.scene.hdrio_scene_current
-        presets = context.scene.hdrio_presets
-        name = presets[cur].name if 0 <= cur < len(presets) else "hdrio_bake"
+        cur = context.scene.hdri_scene_current
+        presets = context.scene.hdri_presets
+        name = presets[cur].name if 0 <= cur < len(presets) else "hdri_bake"
         self.filepath = bpy.path.clean_name(name) + ".exr"
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
@@ -3221,18 +3342,15 @@ class HDRIO_OT_bake(bpy.types.Operator):
         src = eval_sources(np, scene, preview=False)
         out = np.ones((H, W, 4), dtype=np.float32)
         step = max(1, (1 << 20) // W)   # about a million pixels per chunk
-        rot = world_rotation(scene) if self.include_world else None
         wm = context.window_manager
         wm.progress_begin(0, H)
         try:
             for r0 in range(0, H, step):
                 r1 = min(H, r0 + step)
-                out[r0:r1, :, :3] = evaluate_hdri(np, scene, W, H, r0, r1, src, rot=rot)
+                out[r0:r1, :, :3] = evaluate_hdri(np, scene, W, H, r0, r1, src)
                 wm.progress_update(r1)
         finally:
             wm.progress_end()
-        if self.include_world:
-            out[..., :3] = blur_map(np, out[..., :3], scene.hdrio_blur)
         name = os.path.splitext(os.path.basename(path))[0]
         img = bpy.data.images.get(name)
         if img is not None and (tuple(img.size) != (W, H) or not img.is_float or img.source != 'GENERATED'):
@@ -3249,8 +3367,8 @@ class HDRIO_OT_bake(bpy.types.Operator):
             self.report({'ERROR'}, f"Could not save {path}: {ex}")
             return {'CANCELLED'}
         if self.use_as_background:
-            scene.hdrio_image = img
-            scene.hdrio_bg_mode = 'IMAGE'
+            scene.hdri_image = img
+            scene.hdri_bg_mode = 'IMAGE'
         self.report({'INFO'}, f"Baked {W} x {H} HDRI to {path}")
         return {'FINISHED'}
 
@@ -3259,7 +3377,7 @@ class HDRIO_OT_bake(bpy.types.Operator):
 class _HDRIPanel:
     bl_space_type = 'NODE_EDITOR'
     bl_region_type = 'UI'
-    bl_category = "HDRI Octane"
+    bl_category = "HDRI Editor"
 
     @classmethod
     def poll(cls, context):
@@ -3267,36 +3385,36 @@ class _HDRIPanel:
 
 
 class _HDRILightPanel(_HDRIPanel):
-    bl_parent_id = "HDRIO_PT_light"
+    bl_parent_id = "HDRI_PT_light"
 
     @classmethod
     def poll(cls, context):
         scene = context.scene
-        return super().poll(context) and 0 <= scene.hdrio_active_pin_index < len(scene.hdrio_pins)
+        return super().poll(context) and 0 <= scene.hdri_active_pin_index < len(scene.hdri_pins)
 
     @staticmethod
     def pin(context):
-        return context.scene.hdrio_pins[context.scene.hdrio_active_pin_index]
+        return context.scene.hdri_pins[context.scene.hdri_active_pin_index]
 
 
-class HDRIO_PT_node_panel(_HDRIPanel, bpy.types.Panel):
-    bl_label = "HDRI Editor (Octane)"
-    bl_idname = "HDRIO_PT_node_panel"
+class HDRI_PT_node_panel(_HDRIPanel, bpy.types.Panel):
+    bl_label = "HDRI Editor"
+    bl_idname = "HDRI_PT_node_panel"
 
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-        layout.operator("node.hdrio_modal_editor", text="Open 2D Editor", icon='WINDOW')
+        layout.operator("node.hdri_modal_editor", text="Open 2D Editor", icon='WINDOW')
 
         col = layout.column()
         row = col.row(align=True)
-        row.prop(scene, "hdrio_show_preview", text="Preview", emboss=False,
-                 icon='TRIA_DOWN' if scene.hdrio_show_preview else 'TRIA_RIGHT')
-        if scene.hdrio_show_preview:
-            if not scene.hdrio_preview_live:
-                row.operator("hdrio.refresh_preview", text="", icon='FILE_REFRESH')
-            row.prop(scene, "hdrio_preview_live", text="Live", toggle=True)
-        if scene.hdrio_show_preview:
+        row.prop(scene, "hdri_show_preview", text="Preview", emboss=False,
+                 icon='TRIA_DOWN' if scene.hdri_show_preview else 'TRIA_RIGHT')
+        if scene.hdri_show_preview:
+            if not scene.hdri_preview_live:
+                row.operator("hdri.refresh_preview", text="", icon='FILE_REFRESH')
+            row.prop(scene, "hdri_preview_live", text="Live", toggle=True)
+        if scene.hdri_show_preview:
             items = _PREVIEW["items"]
             if _PREVIEW["error"]:
                 col.label(text="Preview unavailable: " + _PREVIEW["error"], icon='ERROR')
@@ -3319,9 +3437,9 @@ class HDRIO_PT_node_panel(_HDRIPanel, bpy.types.Panel):
                 col.label(text="Preview loading...")
 
 
-class HDRIO_PT_scenes(_HDRIPanel, bpy.types.Panel):
+class HDRI_PT_scenes(_HDRIPanel, bpy.types.Panel):
     bl_label = "HDRI Scenes"
-    bl_parent_id = "HDRIO_PT_node_panel"
+    bl_parent_id = "HDRI_PT_node_panel"
 
     def draw_header(self, context):
         self.layout.label(icon='SCENE_DATA')
@@ -3330,111 +3448,111 @@ class HDRIO_PT_scenes(_HDRIPanel, bpy.types.Panel):
         layout = self.layout
         scene = context.scene
         row = layout.row()
-        row.template_list("HDRIO_UL_preset_list", "", scene, "hdrio_presets",
-                          scene, "hdrio_active_preset_index", rows=3)
+        row.template_list("HDRI_UL_preset_list", "", scene, "hdri_presets",
+                          scene, "hdri_active_preset_index", rows=3)
         side = row.column(align=True)
-        side.operator("hdrio.scene_add", icon='ADD', text="")
-        side.operator("hdrio.scene_remove", icon='REMOVE', text="")
+        side.operator("hdri.scene_add", icon='ADD', text="")
+        side.operator("hdri.scene_remove", icon='REMOVE', text="")
         side.separator()
-        side.operator("hdrio.scene_duplicate", icon='DUPLICATE', text="")
-        side.operator("hdrio.scene_add", icon='FILE_NEW', text="").empty = True
+        side.operator("hdri.scene_duplicate", icon='DUPLICATE', text="")
+        side.operator("hdri.scene_add", icon='FILE_NEW', text="").empty = True
         row = layout.row(align=True)
-        row.operator("hdrio.scene_revert", icon='LOOP_BACK', text="Revert")
-        row.operator("hdrio.import_json", icon='IMPORT', text="Import")
-        row.operator("hdrio.export_json", icon='EXPORT', text="Export")
-        if not len(scene.hdrio_presets):
+        row.operator("hdri.scene_revert", icon='LOOP_BACK', text="Revert")
+        row.operator("hdri.import_json", icon='IMPORT', text="Import")
+        row.operator("hdri.export_json", icon='EXPORT', text="Export")
+        if not len(scene.hdri_presets):
             layout.label(text="Click + to store this setup as a scene", icon='INFO')
             return
-        idx = scene.hdrio_active_preset_index
-        if 0 <= idx < len(scene.hdrio_presets):
+        idx = scene.hdri_active_preset_index
+        if 0 <= idx < len(scene.hdri_presets):
             box = layout.box()
-            box.prop(scene, "hdrio_use_markers")
+            box.prop(scene, "hdri_use_markers")
             sub = box.column()
-            sub.active = scene.hdrio_use_markers
+            sub.active = scene.hdri_use_markers
             row = sub.row(align=True)
-            row.prop_search(scene.hdrio_presets[idx], "marker", scene, "timeline_markers", text="", icon='MARKER_HLT')
-            row.operator("hdrio.scene_marker", icon='ADD', text="")
+            row.prop_search(scene.hdri_presets[idx], "marker", scene, "timeline_markers", text="", icon='MARKER_HLT')
+            row.operator("hdri.scene_marker", icon='ADD', text="")
 
 
-class HDRIO_PT_background(_HDRIPanel, bpy.types.Panel):
+class HDRI_PT_background(_HDRIPanel, bpy.types.Panel):
     bl_label = "Background"
-    bl_parent_id = "HDRIO_PT_node_panel"
+    bl_parent_id = "HDRI_PT_node_panel"
 
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-        layout.row().prop(scene, "hdrio_bg_mode", expand=True)
-        if scene.hdrio_bg_mode == 'IMAGE':
-            layout.template_ID(scene, "hdrio_image", open="image.open")
-        elif scene.hdrio_bg_mode == 'GRADIENT':
+        layout.row().prop(scene, "hdri_bg_mode", expand=True)
+        if scene.hdri_bg_mode == 'IMAGE':
+            layout.template_ID(scene, "hdri_image", open="image.open")
+        elif scene.hdri_bg_mode == 'GRADIENT':
             ramp = find_ramp(scene, "bg")
             if ramp:
                 layout.label(text="Bottom (nadir)  →  Top (zenith)")
                 layout.template_color_ramp(ramp, "color_ramp", expand=True)
             else:
-                layout.operator("hdrio.rebuild", icon='FILE_REFRESH', text="Create Gradient")
+                layout.operator("hdri.rebuild", icon='FILE_REFRESH', text="Create Gradient")
         else:
-            layout.prop(scene, "hdrio_base_color")
+            layout.prop(scene, "hdri_base_color")
         col = layout.column(align=True)
-        col.prop(scene, "hdrio_base_strength")
-        col.prop(scene, "hdrio_lights_strength")
-        col.prop(scene, "hdrio_strength")
-        layout.prop(scene, "hdrio_blur")
-        layout.prop(scene, "hdrio_rotation", index=2, text="Rotation")
-        layout.prop(scene, "hdrio_show_rotation")
+        col.prop(scene, "hdri_base_strength")
+        col.prop(scene, "hdri_lights_strength")
+        col.prop(scene, "hdri_strength")
+        layout.prop(scene, "hdri_blur")
+        layout.prop(scene, "hdri_rotation", index=2, text="Rotation")
+        layout.prop(scene, "hdri_show_rotation")
 
 
-class HDRIO_PT_camera(_HDRIPanel, bpy.types.Panel):
+class HDRI_PT_camera(_HDRIPanel, bpy.types.Panel):
     bl_label = "Camera Visibility"
-    bl_parent_id = "HDRIO_PT_node_panel"
+    bl_parent_id = "HDRI_PT_node_panel"
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
         layout = self.layout
         scene = context.scene
         layout.label(text="Light Path > Is Camera Ray")
-        layout.prop(scene, "hdrio_cam_mode", expand=True)
-        if scene.hdrio_cam_mode == 'COLOR':
-            layout.prop(scene, "hdrio_cam_color", text="Camera Sees")
-        layout.label(text="Transparent background: Octane kernel > Alpha channel", icon='INFO')
+        layout.prop(scene, "hdri_cam_mode", expand=True)
+        if scene.hdri_cam_mode == 'COLOR':
+            layout.prop(scene, "hdri_cam_color", text="Camera Sees")
+        layout.prop(scene.render, "film_transparent")
 
 
-class HDRIO_PT_lights(_HDRIPanel, bpy.types.Panel):
+class HDRI_PT_lights(_HDRIPanel, bpy.types.Panel):
     bl_label = "Lights"
-    bl_parent_id = "HDRIO_PT_node_panel"
+    bl_parent_id = "HDRI_PT_node_panel"
 
     def draw(self, context):
         layout = self.layout
         scene = context.scene
         row = layout.row()
-        row.template_list("HDRIO_UL_pin_list", "", scene, "hdrio_pins", scene, "hdrio_active_pin_index", rows=5)
+        row.template_list("HDRI_UL_pin_list", "", scene, "hdri_pins", scene, "hdri_active_pin_index", rows=5)
         col = row.column(align=True)
-        col.operator("hdrio.add_pin", icon='ADD', text="")
-        col.operator("hdrio.remove_pin", icon='REMOVE', text="")
+        col.operator("hdri.add_pin", icon='ADD', text="")
+        col.operator("hdri.remove_pin", icon='REMOVE', text="")
         col.separator()
-        col.operator("hdrio.add_image_light", icon='IMAGE_DATA', text="")
+        col.operator("hdri.add_image_light", icon='IMAGE_DATA', text="")
         col.separator()
-        col.operator("hdrio.move_pin", icon='TRIA_UP', text="").direction = 'UP'
-        col.operator("hdrio.move_pin", icon='TRIA_DOWN', text="").direction = 'DOWN'
+        col.operator("hdri.move_pin", icon='TRIA_UP', text="").direction = 'UP'
+        col.operator("hdri.move_pin", icon='TRIA_DOWN', text="").direction = 'DOWN'
 
 
-class HDRIO_PT_light(_HDRIPanel, bpy.types.Panel):
+class HDRI_PT_light(_HDRIPanel, bpy.types.Panel):
     bl_label = "Active Light"
-    bl_idname = "HDRIO_PT_light"
-    bl_parent_id = "HDRIO_PT_node_panel"
+    bl_idname = "HDRI_PT_light"
+    bl_parent_id = "HDRI_PT_node_panel"
 
     @classmethod
     def poll(cls, context):
         scene = context.scene
-        return super().poll(context) and 0 <= scene.hdrio_active_pin_index < len(scene.hdrio_pins)
+        return super().poll(context) and 0 <= scene.hdri_active_pin_index < len(scene.hdri_pins)
 
     def draw_header(self, context):
-        pin = context.scene.hdrio_pins[context.scene.hdrio_active_pin_index]
+        pin = context.scene.hdri_pins[context.scene.hdri_active_pin_index]
         self.layout.label(text=pin.name, icon='LIGHT_AREA' if pin.shape == 'RECT' else 'LIGHT_POINT')
 
     def draw(self, context):
         layout = self.layout
-        pin = context.scene.hdrio_pins[context.scene.hdrio_active_pin_index]
+        pin = context.scene.hdri_pins[context.scene.hdri_active_pin_index]
         layout.prop(pin, "mute", toggle=True, icon='HIDE_ON' if pin.mute else 'HIDE_OFF',
                     text="Muted" if pin.mute else "Mute")
         layout.row().prop(pin, "shape", expand=True)
@@ -3445,7 +3563,7 @@ class HDRIO_PT_light(_HDRIPanel, bpy.types.Panel):
         col.prop(pin, "rotation", slider=True)
 
 
-class HDRIO_PT_light_color(_HDRILightPanel, bpy.types.Panel):
+class HDRI_PT_light_color(_HDRILightPanel, bpy.types.Panel):
     bl_label = "Color & Brightness"
 
     def draw(self, context):
@@ -3454,7 +3572,7 @@ class HDRIO_PT_light_color(_HDRILightPanel, bpy.types.Panel):
         self.layout.prop(pin, "intensity")
 
 
-class HDRIO_PT_light_fill(_HDRILightPanel, bpy.types.Panel):
+class HDRI_PT_light_fill(_HDRILightPanel, bpy.types.Panel):
     bl_label = "Fill & Texture"
 
     def draw(self, context):
@@ -3468,7 +3586,7 @@ class HDRIO_PT_light_fill(_HDRILightPanel, bpy.types.Panel):
                 layout.template_color_ramp(ramp, "color_ramp", expand=True)
                 layout.label(text="Ramp alpha fades the light", icon='INFO')
             else:
-                layout.operator("hdrio.rebuild", icon='FILE_REFRESH', text="Create Gradient")
+                layout.operator("hdri.rebuild", icon='FILE_REFRESH', text="Create Gradient")
         elif pin.fill == 'SCRIM':
             col = layout.column(align=True)
             col.prop(pin, "scrim_x", slider=True)
@@ -3482,7 +3600,7 @@ class HDRIO_PT_light_fill(_HDRILightPanel, bpy.types.Panel):
         layout.template_ID(pin, "image", open="image.open")
 
 
-class HDRIO_PT_light_falloff(_HDRILightPanel, bpy.types.Panel):
+class HDRI_PT_light_falloff(_HDRILightPanel, bpy.types.Panel):
     bl_label = "Falloff"
 
     def draw(self, context):
@@ -3492,7 +3610,7 @@ class HDRIO_PT_light_falloff(_HDRILightPanel, bpy.types.Panel):
         self.layout.prop(pin, "falloff_curve", text="Curve")
 
 
-class HDRIO_PT_light_transform(_HDRILightPanel, bpy.types.Panel):
+class HDRI_PT_light_transform(_HDRILightPanel, bpy.types.Panel):
     bl_label = "Position"
     bl_options = {'DEFAULT_CLOSED'}
 
@@ -3503,79 +3621,54 @@ class HDRIO_PT_light_transform(_HDRILightPanel, bpy.types.Panel):
         col.prop(pin, "elevation")
 
 
-class HDRIO_PT_light_anim(_HDRILightPanel, bpy.types.Panel):
+class HDRI_PT_light_anim(_HDRILightPanel, bpy.types.Panel):
     bl_label = "Animation"
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
         layout = self.layout
         row = layout.row(align=True)
-        row.operator("hdrio.key_pin", icon='KEYFRAME_HLT', text="Key Light")
-        row.operator("hdrio.unkey_pin", icon='KEYFRAME', text="Unkey Frame")
-        layout.prop(context.scene, "hdrio_key_only_changed")
-        layout.operator("hdrio.clear_pin_keys", icon='TRASH', text="Clear All Keyframes")
+        row.operator("hdri.key_pin", icon='KEYFRAME_HLT', text="Key Light")
+        row.operator("hdri.unkey_pin", icon='KEYFRAME', text="Unkey Frame")
+        layout.prop(context.scene, "hdri_key_only_changed")
+        layout.operator("hdri.clear_pin_keys", icon='TRASH', text="Clear All Keyframes")
 
 
-class HDRIO_PT_octane(_HDRIPanel, bpy.types.Panel):
-    bl_label = "Octane Map"
-    bl_parent_id = "HDRIO_PT_node_panel"
-
-    def draw(self, context):
-        layout = self.layout
-        scene = context.scene
-        if not octane_available():
-            layout.label(text="The Octane add-on is not enabled", icon='ERROR')
-            return
-        w, h = _MAP["size"]
-        layout.label(text=_MAP["status"] or "Waiting for the first map",
-                     icon='CHECKMARK' if _MAP["final"] else 'TIME')
-        col = layout.column(align=True)
-        col.prop(scene, "hdrio_map_res", text="Final")
-        col.prop(scene, "hdrio_map_live_res", text="While Editing")
-        if w:
-            layout.label(text=f"Current map: {w} x {h}")
-        row = layout.row(align=True)
-        row.operator("hdrio.refresh_map", icon='FILE_REFRESH', text="Refresh")
-        row.operator("hdrio.rebuild", icon='NODETREE', text="Rebuild World")
-        layout.operator("hdrio.import_cycles", icon='IMPORT')
-
-
-class HDRIO_PT_output(_HDRIPanel, bpy.types.Panel):
+class HDRI_PT_output(_HDRIPanel, bpy.types.Panel):
     bl_label = "Bake & Export"
-    bl_parent_id = "HDRIO_PT_node_panel"
+    bl_parent_id = "HDRI_PT_node_panel"
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
         layout = self.layout
-        layout.operator("hdrio.bake", icon='RENDER_STILL', text="Bake HDRI Image...")
+        layout.operator("hdri.bake", icon='RENDER_STILL', text="Bake HDRI Image...")
         row = layout.row(align=True)
-        row.operator("hdrio.export_json", icon='EXPORT', text="Export JSON")
-        row.operator("hdrio.import_json", icon='IMPORT', text="Import JSON")
-        layout.operator("hdrio.rebuild", icon='FILE_REFRESH')
+        row.operator("hdri.export_json", icon='EXPORT', text="Export JSON")
+        row.operator("hdri.import_json", icon='IMPORT', text="Import JSON")
+        layout.operator("hdri.rebuild", icon='FILE_REFRESH')
 
 
 # =============================================================================
 #  REGISTER
 # =============================================================================
 classes = (
-    HDRIOPinItem, HDRIOPresetItem, HDRIO_UL_pin_list, HDRIO_UL_preset_list,
-    HDRIO_OT_scene_add, HDRIO_OT_scene_remove, HDRIO_OT_scene_duplicate, HDRIO_OT_scene_revert, HDRIO_OT_scene_marker,
-    HDRIO_OT_export_json, HDRIO_OT_import_json, HDRIO_OT_bake,
-    HDRIO_OT_add_pin, HDRIO_OT_remove_pin, HDRIO_OT_rebuild, HDRIO_OT_refresh_map, HDRIO_OT_import_cycles, HDRIO_OT_color_picker, HDRIO_OT_move_pin,
-    HDRIO_OT_refresh_preview, HDRIO_OT_add_image_light, HDRIO_OT_key_pin, HDRIO_OT_unkey_pin,
-    HDRIO_OT_clear_pin_keys, HDRIO_OT_modal_editor,
-    HDRIO_PT_node_panel, HDRIO_PT_scenes, HDRIO_PT_octane, HDRIO_PT_background, HDRIO_PT_camera,
-    HDRIO_PT_lights,
-    HDRIO_PT_light, HDRIO_PT_light_color, HDRIO_PT_light_fill, HDRIO_PT_light_falloff,
-    HDRIO_PT_light_transform, HDRIO_PT_light_anim, HDRIO_PT_output,
+    HDRIPinItem, HDRIPresetItem, HDRI_UL_pin_list, HDRI_UL_preset_list,
+    HDRI_OT_scene_add, HDRI_OT_scene_remove, HDRI_OT_scene_duplicate, HDRI_OT_scene_revert, HDRI_OT_scene_marker,
+    HDRI_OT_export_json, HDRI_OT_import_json, HDRI_OT_bake,
+    HDRI_OT_add_pin, HDRI_OT_remove_pin, HDRI_OT_rebuild, HDRI_OT_color_picker, HDRI_OT_move_pin,
+    HDRI_OT_refresh_preview, HDRI_OT_add_image_light, HDRI_OT_key_pin, HDRI_OT_unkey_pin,
+    HDRI_OT_clear_pin_keys, HDRI_OT_modal_editor,
+    HDRI_PT_node_panel, HDRI_PT_scenes, HDRI_PT_background, HDRI_PT_camera, HDRI_PT_lights,
+    HDRI_PT_light, HDRI_PT_light_color, HDRI_PT_light_fill, HDRI_PT_light_falloff,
+    HDRI_PT_light_transform, HDRI_PT_light_anim, HDRI_PT_output,
 )
 
 _SCENE_PROPS = (
-    "hdrio_use_env", "hdrio_bg_mode", "hdrio_image", "hdrio_base_color", "hdrio_strength", "hdrio_base_strength",
-    "hdrio_lights_strength", "hdrio_show_preview", "hdrio_preview_live", "hdrio_blur", "hdrio_rotation", "hdrio_canvas_init", "hdrio_cam_mode",
-    "hdrio_cam_color", "hdrio_pins", "hdrio_active_pin_index", "hdrio_canvas_x", "hdrio_canvas_y",
-    "hdrio_canvas_w", "hdrio_key_only_changed", "hdrio_map_res", "hdrio_map_live_res", "hdrio_presets", "hdrio_active_preset_index", "hdrio_scene_current",
-    "hdrio_show_rotation", "hdrio_use_markers",
+    "hdri_use_env", "hdri_bg_mode", "hdri_image", "hdri_base_color", "hdri_strength", "hdri_base_strength",
+    "hdri_lights_strength", "hdri_show_preview", "hdri_preview_live", "hdri_blur", "hdri_rotation", "hdri_canvas_init", "hdri_cam_mode",
+    "hdri_cam_color", "hdri_pins", "hdri_active_pin_index", "hdri_canvas_x", "hdri_canvas_y",
+    "hdri_canvas_w", "hdri_key_only_changed", "hdri_presets", "hdri_active_preset_index", "hdri_scene_current",
+    "hdri_show_rotation", "hdri_use_markers",
 )
 
 _HANDLERS = (
@@ -3588,12 +3681,13 @@ _HANDLERS = (
 
 
 def register():
+    """Register classes, the preview icons, the sidebar draw handler, app handlers and scene properties."""
     _STATE.update(running=False, handle=None, area=None, hover=None)
     for cls in classes:
         bpy.utils.register_class(cls)
     _PREVIEW["pcoll"] = bpy.utils.previews.new()
-    _PREVIEW["items"] = [_PREVIEW["pcoll"].new("hdrio_editor_preview_west"),
-                         _PREVIEW["pcoll"].new("hdrio_editor_preview_east")]
+    _PREVIEW["items"] = [_PREVIEW["pcoll"].new("hdri_editor_preview_west"),
+                         _PREVIEW["pcoll"].new("hdri_editor_preview_east")]
     _PREVIEW["ui_handle"] = bpy.types.SpaceNodeEditor.draw_handler_add(
         _draw_sidebar_preview, (), 'UI', 'POST_PIXEL')
     for name, fn in _HANDLERS:
@@ -3601,75 +3695,67 @@ def register():
         if fn not in lst:
             lst.append(fn)
     S = bpy.types.Scene
-    S.hdrio_use_env = BoolProperty(name="Base Image (legacy)", default=False, options={'HIDDEN'})
-    S.hdrio_bg_mode = EnumProperty(
+    S.hdri_use_env = BoolProperty(name="Base Image (legacy)", default=False, options={'HIDDEN'})
+    S.hdri_bg_mode = EnumProperty(
         name="Background",
         items=[('COLOR', "Color", "Flat background color"),
                ('GRADIENT', "Gradient", "Vertical gradient from the bottom (nadir) to the top (zenith)"),
                ('IMAGE', "Image", "An HDRI / image as background")],
         default='COLOR', update=on_update)
-    S.hdrio_image = PointerProperty(name="HDRI Image", type=bpy.types.Image, update=on_update)
-    S.hdrio_base_color = FloatVectorProperty(name="Base Color", subtype='COLOR', default=(0.01, 0.01, 0.01, 1.0),
+    S.hdri_image = PointerProperty(name="HDRI Image", type=bpy.types.Image, update=on_update)
+    S.hdri_base_color = FloatVectorProperty(name="Base Color", subtype='COLOR', default=(0.01, 0.01, 0.01, 1.0),
                                             size=4, min=0.0, max=1.0, update=on_update)
-    S.hdrio_strength = FloatProperty(name="Overall Strength", description="Multiplies base image and lights together",
+    S.hdri_strength = FloatProperty(name="Overall Strength", description="Multiplies base image and lights together",
                                     default=1.0, min=0.0, soft_max=10.0, update=on_update)
-    S.hdrio_base_strength = FloatProperty(name="Base Strength", description="Strength of the base image / colour only",
+    S.hdri_base_strength = FloatProperty(name="Base Strength", description="Strength of the base image / colour only",
                                          default=1.0, min=0.0, soft_max=10.0, update=on_update)
-    S.hdrio_lights_strength = FloatProperty(name="Lights Strength", description="Multiplies every light's brightness",
+    S.hdri_lights_strength = FloatProperty(name="Lights Strength", description="Multiplies every light's brightness",
                                            default=1.0, min=0.0, soft_max=10.0, update=on_update)
-    S.hdrio_blur = FloatProperty(
+    S.hdri_blur = FloatProperty(
         name="Blur", description=("Blurs the whole HDRI (base image and lights) by jittering the lookup direction. "
                                   "Degrees; the result is noisy until enough render samples accumulate"),
         default=0.0, min=0.0, max=90.0, precision=2, update=on_update)
-    S.hdrio_rotation = FloatVectorProperty(
+    S.hdri_rotation = FloatVectorProperty(
         name="Rotation", description="Spin the whole HDRI (base image and lights) around the vertical axis "
                                      "(only Z is used)",
         subtype='EULER', unit='ROTATION', size=3, default=(0.0, 0.0, 0.0), update=on_update)
-    S.hdrio_canvas_init = BoolProperty(default=False)
-    S.hdrio_show_rotation = BoolProperty(
+    S.hdri_canvas_init = BoolProperty(default=False)
+    S.hdri_show_rotation = BoolProperty(
         name="Show Rotation in Editor", default=True,
         description="Show the HDRI rotation in the 2D editor (Z spin) and in the preview",
         update=_on_show_rotation)
-    S.hdrio_use_markers = BoolProperty(
+    S.hdri_use_markers = BoolProperty(
         name="Switch Scenes at Markers", default=True,
         description="During playback and rendering, switch to the HDRI scene linked to the last marker reached")
-    S.hdrio_key_only_changed = BoolProperty(
+    S.hdri_key_only_changed = BoolProperty(
         name="Only Changed", default=True,
         description="Key Light (and auto-key in the 2D editor) only key the properties whose value changed")
-    S.hdrio_show_preview = BoolProperty(name="Show Preview", default=True,
+    S.hdri_show_preview = BoolProperty(name="Show Preview", default=True,
                                        update=lambda self, ctx: request_preview(force=True))
-    S.hdrio_preview_live = BoolProperty(
+    S.hdri_preview_live = BoolProperty(
         name="Live Preview", description="Update the preview while you edit. Turn off to freeze it "
                                          "(use the refresh button to update it once)",
         default=True, update=lambda self, ctx: request_preview(force=True))
-    S.hdrio_cam_mode = EnumProperty(
+    S.hdri_cam_mode = EnumProperty(
         name="Camera Sees",
         items=[('VISIBLE', "Same as Lighting", "Camera sees the HDRI (no Light Path mix)"),
                ('COLOR', "Solid Color", "Camera rays see a flat colour; lighting still comes from the HDRI")],
         default='VISIBLE', update=on_update)
-    S.hdrio_cam_color = FloatVectorProperty(name="Camera Color", subtype='COLOR', default=(0.0, 0.0, 0.0, 1.0),
+    S.hdri_cam_color = FloatVectorProperty(name="Camera Color", subtype='COLOR', default=(0.0, 0.0, 0.0, 1.0),
                                            size=4, min=0.0, max=1.0, update=on_update)
-    S.hdrio_pins = CollectionProperty(type=HDRIOPinItem)
-    S.hdrio_active_pin_index = IntProperty(default=0)
-    S.hdrio_canvas_x = FloatProperty(default=100.0)
-    S.hdrio_canvas_y = FloatProperty(default=100.0)
-    S.hdrio_canvas_w = FloatProperty(name="Canvas Size", default=800.0, min=100.0, max=8000.0)
-    S.hdrio_map_res = EnumProperty(
-        name="Map Resolution", description="Resolution of the HDRI map Octane renders with",
-        items=[('1024', "1K  (1024 x 512)", ""), ('2048', "2K  (2048 x 1024)", ""),
-               ('4096', "4K  (4096 x 2048)", ""), ('8192', "8K  (8192 x 4096)", "")],
-        default='2048', update=lambda self, ctx: request_map(force=True))
-    S.hdrio_map_live_res = EnumProperty(
-        name="Live Resolution", description="Quick map sent to Octane while you are editing",
-        items=[('512', "512 x 256", ""), ('1024', "1024 x 512", ""), ('2048', "2048 x 1024", "")],
-        default='1024', update=lambda self, ctx: request_map(force=True))
-    S.hdrio_presets = CollectionProperty(type=HDRIOPresetItem)
-    S.hdrio_active_preset_index = IntProperty(default=0, update=_on_scene_select)
-    S.hdrio_scene_current = IntProperty(default=-1, options={'HIDDEN'})
+    S.hdri_pins = CollectionProperty(type=HDRIPinItem)
+    S.hdri_active_pin_index = IntProperty(default=0)
+    S.hdri_canvas_x = FloatProperty(default=100.0)
+    S.hdri_canvas_y = FloatProperty(default=100.0)
+    S.hdri_canvas_w = FloatProperty(name="Canvas Size", default=800.0, min=100.0, max=8000.0)
+    S.hdri_presets = CollectionProperty(type=HDRIPresetItem)
+    S.hdri_active_preset_index = IntProperty(default=0, update=_on_scene_select)
+    S.hdri_scene_current = IntProperty(default=-1, options={'HIDDEN'})
     request_preview()
 
 
 def unregister():
+    """Undo register(): handlers, previews, classes and scene properties (saved data is kept)."""
     if _STATE["handle"] is not None:
         try:
             bpy.types.SpaceNodeEditor.draw_handler_remove(_STATE["handle"], 'WINDOW')
@@ -3680,13 +3766,6 @@ def unregister():
         lst = getattr(bpy.app.handlers, name)
         if fn in lst:
             lst.remove(fn)
-    for fn in (_map_timer,):
-        try:
-            if bpy.app.timers.is_registered(fn):
-                bpy.app.timers.unregister(fn)
-        except Exception:
-            pass
-    _MAP.update(timer=False, dirty=False, key=None, final=False, job=None, status="", size=(0, 0))
     if _PREVIEW["ui_handle"] is not None:
         try:
             bpy.types.SpaceNodeEditor.draw_handler_remove(_PREVIEW["ui_handle"], 'UI')
