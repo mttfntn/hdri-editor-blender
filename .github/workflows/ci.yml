@@ -1,0 +1,140 @@
+# Tests and builds on every push and pull request. A pushed vX.Y.Z tag also publishes a GitHub release
+# with both zips (HDRI Editor and HDRI Editor for Octane) built in this same job, and writes the zip sizes
+# to the `badges` branch for the README's download-size badges.
+# No workflow artifacts are uploaded: the account's artifact storage quota is shared with other repos,
+# and a full quota must not break CI or releases.
+# OctaneBlender is not available here: the Octane world tests report SKIP (they run locally with --octane).
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # Supported Blender versions: 5.3 only (see hdri_editor/blender_manifest.toml).
+  BLENDER_VERSION: "5.3.0"
+  BLENDER_SERIES: "5.3"
+  BLENDER_SHA256: "dacb8264197a3f7fda6001285a5a506fc97ee943881261c2c3bd63c882f22e05"
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write  # only used by the release steps, which run for tags only
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Octane version is generated from the base
+        run: python3 tools/make_octane.py --check
+
+      - name: Cache Blender
+        id: cache
+        uses: actions/cache@v5
+        with:
+          path: blender-dl
+          key: blender-${{ env.BLENDER_VERSION }}-linux-x64-${{ env.BLENDER_SHA256 }}
+
+      # download.blender.org may refuse CI machines; the official mirrors are tried next.
+      - name: Download Blender (with retries and official mirrors)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -u
+          file="blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          mkdir -p blender-dl
+          for base in \
+            "https://download.blender.org/release" \
+            "https://mirrors.ocf.berkeley.edu/blender/release" \
+            "https://ftp.nluug.nl/pub/graphics/blender/release" \
+            "https://mirror.clarkson.edu/blender/release"; do
+            url="$base/Blender${BLENDER_SERIES}/$file"
+            echo "Trying $url"
+            if curl -fL --retry 4 --retry-delay 10 --retry-all-errors --connect-timeout 30 \
+                 -A "Mozilla/5.0 (X11; Linux x86_64)" -o "blender-dl/$file" "$url" \
+               && echo "${BLENDER_SHA256}  blender-dl/$file" | sha256sum -c -; then
+              exit 0
+            fi
+            rm -f "blender-dl/$file"
+          done
+          echo "::error::Could not download $file from any mirror"
+          exit 1
+
+      - name: Unpack Blender
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 \
+            libegl1 libxkbcommon0 libsm6 libice6
+          tar -xf blender-dl/blender-*.tar.xz
+          echo "BLENDER=$PWD/$(ls -d blender-*-linux-x64)/blender" >> "$GITHUB_ENV"
+
+      - name: Run tests
+        run: python3 tests/run.py
+
+      - name: Build and validate both extensions
+        run: python3 tools/build.py
+
+      - name: Install both zips in a scratch profile and use them
+        run: python3 tests/run.py --script tests/smoke_install.py -- dist/hdri_editor-*.zip dist/hdri_editor_octane-*.zip
+
+      # ---- Release (tags only) ----
+
+      # actions/checkout fetches the commit, not the annotated tag object, so the
+      # tag message would come back empty. Fetch the tag itself.
+      - name: Fetch tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+
+      - name: Check tag matches both manifest versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          for m in hdri_editor/blender_manifest.toml hdri_editor_octane/blender_manifest.toml; do
+            v=$(sed -n 's/^version = "\(.*\)"/\1/p' "$m")
+            if [ "v$v" != "$GITHUB_REF_NAME" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match version $v in $m"
+              exit 1
+            fi
+          done
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::error::Tag $GITHUB_REF_NAME has no message; create it with git tag -a"
+            exit 1
+          fi
+          cat notes.md
+          gh release create "$GITHUB_REF_NAME" dist/hdri_editor-*.zip dist/hdri_editor_octane-*.zip \
+            --title "HDRI Editor $GITHUB_REF_NAME" --notes-file notes.md
+
+      # shields.io cannot read release-download URLs, so the badges read this small file instead.
+      # The `badges` branch only ever holds size.json and is replaced on each release: don't delete it.
+      - name: Update download-size badges
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import glob, json, os
+          sizes = {}
+          for z in sorted(glob.glob("dist/*.zip")):
+              name = os.path.basename(z).rsplit("-", 1)[0]
+              sizes[name] = f"{os.path.getsize(z) / 1024:.0f} KB"
+          with open("size.json", "w") as f:
+              json.dump(sizes, f)
+          print(sizes)
+          PY
+          tmp=$(mktemp -d)
+          cp size.json "$tmp/"
+          cd "$tmp"
+          git init -q -b badges
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add size.json
+          git commit -q -m "Download sizes for ${GITHUB_REF_NAME}"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" badges
